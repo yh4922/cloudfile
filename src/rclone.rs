@@ -239,9 +239,18 @@ pub fn list_dirs(conn: &Connection, secret: &Secret, sub: &str) -> Result<Vec<St
         .filter(|l| !l.is_empty())
         .filter(|l| !l.contains('\u{0}'))
         .collect();
-    dirs.sort();
-    dirs.dedup();
+    sort_dir_names(&mut dirs);
     Ok(dirs)
+}
+
+/// 目录名排序：忽略大小写，同名前缀再按原始字符串稳定排序。
+fn sort_dir_names(dirs: &mut Vec<String>) {
+    dirs.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    dirs.dedup();
 }
 
 /// 测试连接，返回耗时（毫秒）。
@@ -322,6 +331,23 @@ mod tests {
         assert!(envs
             .iter()
             .any(|(k, v)| k == "RCLONE_CONFIG_CF_ABC123_ACCESS_KEY_ID" && v == "AK"));
+    }
+
+    #[test]
+    fn dir_names_sorted_case_insensitively() {
+        let mut names = vec![
+            "zeta".to_string(),
+            "Beta".to_string(),
+            "alpha".to_string(),
+            ".ssh".to_string(),
+            "Build".to_string(),
+            "build".to_string(),
+        ];
+        sort_dir_names(&mut names);
+        assert_eq!(
+            names,
+            vec![".ssh", "alpha", "Beta", "Build", "build", "zeta"]
+        );
     }
 
     #[test]

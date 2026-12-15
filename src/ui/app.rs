@@ -4,11 +4,11 @@ use crate::config::{
 };
 use crate::ui::input::TextInput;
 use crate::{autostart, logbus, mounts, rclone, secrets, update};
-#[cfg(not(target_os = "windows"))]
-use gpui::MouseButton;
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, Render, SharedString, Stateful, Window, WindowControlArea,
+    div, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Div, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Render, ScrollHandle, SharedString, Stateful, Subscription, Window,
+    WindowControlArea,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -578,6 +578,25 @@ struct EngineInfo {
 
 // ───────────────────────── 主视图 ─────────────────────────
 
+struct ScrollDrag {
+    id: &'static str,
+    grab: f32,
+}
+
+/// (viewport_height, max_scroll, thumb_height, thumb_top)
+fn scroll_metrics(handle: &ScrollHandle) -> (f32, f32, f32, f32) {
+    let vh = handle.bounds().size.height / px(1.);
+    let max = (handle.max_offset().height / px(1.)).max(0.);
+    if vh <= 1. || max <= 0.5 {
+        return (vh, max, 0., 0.);
+    }
+    let thumb_h = (vh * vh / (vh + max)).clamp(28., vh);
+    let travel = (vh - thumb_h).max(0.);
+    let offset = (-(handle.offset().y / px(1.))).clamp(0., max);
+    let top = if max > 0. { offset / max * travel } else { 0. };
+    (vh, max, thumb_h, top)
+}
+
 pub struct AppView {
     focus_handle: FocusHandle,
     screen: Screen,
@@ -600,6 +619,20 @@ pub struct AppView {
     confirm_remove: Option<String>,
     native_window: Option<crate::tray::NativeWindow>,
     tray: Option<crate::tray::TrayHandle>,
+    mounts_scroll: ScrollHandle,
+    storages_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
+    form_scroll: ScrollHandle,
+    wizard_scroll: ScrollHandle,
+    dir_scroll: ScrollHandle,
+    scroll_drag: Option<ScrollDrag>,
+    scroll_snapshot: HashMap<&'static str, (f32, f32)>,
+    dir_jump: Entity<TextInput>,
+    _dir_jump_sub: Subscription,
+    dir_jump_query: String,
+    dir_jump_match: Option<usize>,
+    dir_jump_focus_pending: bool,
+    show_hidden_dirs: bool,
 }
 
 impl Focusable for AppView {
@@ -623,6 +656,10 @@ impl AppView {
             i
         });
         let mac_path = cx.new(|cx| TextInput::new(cx, "留空则使用默认路径", false));
+        let dir_jump = cx.new(|cx| TextInput::new(cx, "输入字母定位文件夹…", false));
+        let dir_jump_sub = cx.observe(&dir_jump, |this, _input, cx| {
+            this.on_dir_jump_changed(cx);
+        });
         let engine = EngineInfo {
             version: rclone::rclone_version(),
             winfsp: mounts::winfsp_installed(),
@@ -673,6 +710,20 @@ impl AppView {
             confirm_remove: None,
             native_window,
             tray: None,
+            mounts_scroll: ScrollHandle::new(),
+            storages_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
+            form_scroll: ScrollHandle::new(),
+            wizard_scroll: ScrollHandle::new(),
+            dir_scroll: ScrollHandle::new(),
+            scroll_drag: None,
+            scroll_snapshot: HashMap::new(),
+            dir_jump,
+            _dir_jump_sub: dir_jump_sub,
+            dir_jump_query: String::new(),
+            dir_jump_match: None,
+            dir_jump_focus_pending: false,
+            show_hidden_dirs: false,
         };
 
         // 托盘初始化（等事件循环启动后在主线程创建）与事件轮询
@@ -685,7 +736,12 @@ impl AppView {
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
-                let alive = this.update(cx, |this, cx| this.poll_tray(cx)).is_ok();
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.poll_tray(cx);
+                        this.sync_scrollbars(cx);
+                    })
+                    .is_ok();
                 if !alive {
                     break;
                 }
@@ -840,6 +896,8 @@ impl AppView {
         self.wizard.drive_type = s.default_drive_type;
         self.wizard.win_drive = None;
         self.wizard.mac_path.update(cx, |i, cx| i.set_value("", cx));
+        self.clear_dir_jump(cx);
+        self.dir_scroll.set_offset(point(px(0.), px(0.)));
     }
 
     // ───────────── 云存储 ─────────────
@@ -1022,6 +1080,11 @@ impl AppView {
     fn load_dirs(&mut self, cx: &mut Context<Self>) {
         self.wizard.dir_request += 1;
         let req = self.wizard.dir_request;
+        self.clear_dir_jump(cx);
+        self.dir_scroll.set_offset(point(px(0.), px(0.)));
+        if self.wizard.step == 1 {
+            self.dir_jump_focus_pending = true;
+        }
         let Some(conn) = self
             .wizard
             .storage_id
@@ -1050,6 +1113,8 @@ impl AppView {
                     return;
                 }
                 this.wizard.dirs_loading = false;
+                this.dir_scroll.set_offset(point(px(0.), px(0.)));
+                this.dir_jump_match = None;
                 match res {
                     Ok(dirs) => {
                         this.wizard.dirs = dirs;
@@ -1622,13 +1687,25 @@ impl AppView {
         }
     }
 
-    /// 所有页面统一的固定高度结构：固定高度页头 + 剩余高度内滚动的内容区。
+    /// 所有页面统一的固定高度结构：固定高度页头 + 剩余高度内滚动的内容区，右侧带可拖动滚动条。
     fn page_shell(
         &self,
         header: Div,
         scroll_id: &'static str,
-        body: impl IntoElement,
+        handle: ScrollHandle,
+        body: impl IntoElement + 'static,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scrollable = div()
+            .id(scroll_id)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .child(body);
         div()
             .flex()
             .flex_col()
@@ -1646,18 +1723,227 @@ impl AppView {
                     .h(px(56.))
                     .child(header),
             )
-            .child(
-                div()
-                    .id(scroll_id)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(body),
-            )
+            .child(self.with_scrollbar(scroll_id, handle, scrollable, cx))
             .into_any_element()
+    }
+
+    /// 给一个已设置 overflow_y_scroll + track_scroll 的容器加上可见、可拖动的滚动条。
+    fn with_scrollbar(
+        &self,
+        id: &'static str,
+        handle: ScrollHandle,
+        scrollable: impl IntoElement + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (vh, max, thumb_h, thumb_top) = scroll_metrics(&handle);
+        let dragging = self.scroll_drag.as_ref().map(|d| d.id) == Some(id);
+        let move_handle = handle.clone();
+        let mut wrapper = div()
+            .id(SharedString::from(format!("{id}-wrap")))
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_hidden()
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                this.drag_scroll(id, &move_handle, ev.position.y, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| this.end_scroll_drag(id, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseUpEvent, _, cx| this.end_scroll_drag(id, cx)),
+            )
+            .child(scrollable);
+        if max > 0.5 && vh > 1. {
+            let down_handle = handle.clone();
+            let overlay = div()
+                .id(SharedString::from(format!("{id}-bar")))
+                .absolute()
+                .right(px(0.))
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(16.))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.begin_scroll_drag(id, &down_handle, ev.position.y, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(4.))
+                        .top(px(3.))
+                        .bottom(px(3.))
+                        .w(px(8.))
+                        .rounded(px(4.))
+                        .bg(rgb(C_PLASTIC_DEEP)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(4.))
+                        .top(px(thumb_top + 3.))
+                        .w(px(8.))
+                        .h(px(thumb_h))
+                        .rounded(px(4.))
+                        .bg(rgb(if dragging { C_PRIMARY } else { C_ALUMINUM_DEEP })),
+                );
+            wrapper = wrapper.child(overlay);
+        }
+        wrapper
+    }
+
+    fn begin_scroll_drag(
+        &mut self,
+        id: &'static str,
+        handle: &ScrollHandle,
+        pointer_y: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = handle.bounds();
+        let vh = bounds.size.height / px(1.);
+        let max = (handle.max_offset().height / px(1.)).max(0.);
+        if vh <= 1. || max <= 0.5 {
+            return;
+        }
+        let thumb_h = (vh * vh / (vh + max)).clamp(28., vh);
+        let rel = (pointer_y - bounds.top()) / px(1.);
+        let current_top =
+            (-(handle.offset().y / px(1.))).clamp(0., max) / max * (vh - thumb_h).max(0.);
+        let grab = if rel >= current_top && rel <= current_top + thumb_h {
+            rel - current_top
+        } else {
+            thumb_h / 2.
+        };
+        self.scroll_drag = Some(ScrollDrag { id, grab });
+        self.apply_scroll_drag(handle, rel, cx);
+    }
+
+    fn drag_scroll(
+        &mut self,
+        id: &'static str,
+        handle: &ScrollHandle,
+        pointer_y: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.scroll_drag.as_ref() else {
+            return;
+        };
+        if drag.id != id {
+            return;
+        }
+        let rel = (pointer_y - handle.bounds().top()) / px(1.);
+        self.apply_scroll_drag(handle, rel, cx);
+    }
+
+    fn apply_scroll_drag(&mut self, handle: &ScrollHandle, rel: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.scroll_drag.as_ref() else {
+            return;
+        };
+        let grab = drag.grab;
+        let vh = handle.bounds().size.height / px(1.);
+        let max = (handle.max_offset().height / px(1.)).max(0.);
+        if vh <= 1. || max <= 0.5 {
+            return;
+        }
+        let thumb_h = (vh * vh / (vh + max)).clamp(28., vh);
+        let travel = (vh - thumb_h).max(0.);
+        let thumb_top = (rel - grab).clamp(0., travel);
+        let ratio = if travel > 0. { thumb_top / travel } else { 0. };
+        handle.set_offset(point(px(0.), px(-ratio * max)));
+        cx.notify();
+    }
+
+    fn end_scroll_drag(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if self.scroll_drag.as_ref().map(|d| d.id) == Some(id) {
+            self.scroll_drag = None;
+            cx.notify();
+        }
+    }
+
+    /// 鼠标滚轮滚动不会触发重绘，这里轮询各滚动区偏移，保证自绘滚动条同步更新。
+    fn sync_scrollbars(&mut self, cx: &mut Context<Self>) {
+        let handles = [
+            ("mounts-scroll", self.mounts_scroll.clone()),
+            ("storages-scroll", self.storages_scroll.clone()),
+            ("settings-scroll", self.settings_scroll.clone()),
+            ("form-scroll", self.form_scroll.clone()),
+            ("wizard-scroll", self.wizard_scroll.clone()),
+            ("wiz-dir-list", self.dir_scroll.clone()),
+        ];
+        let mut changed = false;
+        for (id, handle) in handles {
+            let off = (-(handle.offset().y / px(1.))).round();
+            let max = (handle.max_offset().height / px(1.)).round();
+            let snap = (off, max);
+            if self.scroll_snapshot.get(id).copied() != Some(snap) {
+                self.scroll_snapshot.insert(id, snap);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn visible_dirs(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = self
+            .wizard
+            .dirs
+            .iter()
+            .filter(|d| self.show_hidden_dirs || !d.starts_with('.'))
+            .cloned()
+            .collect();
+        dirs.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        dirs.dedup();
+        dirs
+    }
+
+    fn clear_dir_jump(&mut self, cx: &mut Context<Self>) {
+        self.dir_jump_query.clear();
+        self.dir_jump_match = None;
+        let current = self.dir_jump.read(cx).value();
+        if !current.is_empty() {
+            self.dir_jump.update(cx, |i, cx| i.set_value("", cx));
+        }
+    }
+
+    fn on_dir_jump_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.dir_jump.read(cx).value().trim().to_string();
+        if query == self.dir_jump_query {
+            return;
+        }
+        self.dir_jump_query = query;
+        self.apply_dir_jump(cx);
+    }
+
+    fn apply_dir_jump(&mut self, cx: &mut Context<Self>) {
+        let query = self.dir_jump_query.trim().to_lowercase();
+        if query.is_empty() {
+            self.dir_jump_match = None;
+            cx.notify();
+            return;
+        }
+        let dirs = self.visible_dirs();
+        let idx = dirs
+            .iter()
+            .position(|d| d.to_lowercase().starts_with(&query));
+        self.dir_jump_match = idx;
+        if let Some(i) = idx {
+            self.dir_scroll.scroll_to_top_of_item(i);
+        }
+        cx.notify();
     }
 
     fn render_header(&self, title: &str, subtitle: &str, action: Option<AnyElement>) -> Div {
@@ -2037,7 +2323,13 @@ impl AppView {
             &format!("共 {} 个挂载 · {} 个运行中", specs.len(), running_count),
             Some(action),
         );
-        self.page_shell(header, "mounts-scroll", body)
+        self.page_shell(
+            header,
+            "mounts-scroll",
+            self.mounts_scroll.clone(),
+            body,
+            cx,
+        )
     }
 
     // ───────────── 渲染：云存储页 ─────────────
@@ -2268,7 +2560,13 @@ impl AppView {
             "管理 S3 / SFTP / WebDAV 连接，密钥保存在系统钥匙串",
             Some(action),
         );
-        self.page_shell(header, "storages-scroll", content)
+        self.page_shell(
+            header,
+            "storages-scroll",
+            self.storages_scroll.clone(),
+            content,
+            cx,
+        )
     }
 
     // ───────────── 渲染：云存储表单页 ─────────────
@@ -2615,7 +2913,9 @@ impl AppView {
         self.page_shell(
             header,
             "form-scroll",
+            self.form_scroll.clone(),
             div().flex().flex_col().w(px(760.)).pt(px(14.)).child(card),
+            cx,
         )
     }
 
@@ -2694,36 +2994,86 @@ impl AppView {
             },
         ));
 
-        let content: AnyElement = match step {
-            0 => self.render_wizard_storage(cx),
-            1 => self.render_wizard_dir(cx),
-            _ => self.render_wizard_options(cx),
-        };
-
-        let header = div()
+        let header_area = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.))
+            .flex_none()
             .w_full()
+            .h(px(56.))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(1.))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .w_full()
                     .child(
                         div()
-                            .text_size(px(21.))
-                            .font_weight(FontWeight(600.))
-                            .text_color(rgb(C_FG))
-                            .child(title.to_string()),
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(21.))
+                                    .font_weight(FontWeight(600.))
+                                    .text_color(rgb(C_FG))
+                                    .child(title.to_string()),
+                            )
+                            .child(legend("选择云存储 → 选择目录 → 设置挂载点", C_MUTED)),
                     )
-                    .child(legend("选择云存储 → 选择目录 → 设置挂载点", C_MUTED)),
-            )
-            .child(div().flex_1())
-            .child(stepper)
-            .child(cancel);
-        self.page_shell(header, "wizard-scroll", content)
+                    .child(div().flex_1())
+                    .child(stepper)
+                    .child(cancel),
+            );
+
+        if step == 1 {
+            let dir_content = self.render_wizard_dir(cx);
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_hidden()
+                .child(header_area)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .pt(px(12.))
+                        .child(dir_content),
+                )
+                .into_any_element();
+        }
+
+        let content: AnyElement = match step {
+            0 => self.render_wizard_storage(cx),
+            _ => self.render_wizard_options(cx),
+        };
+        let scrollable = div()
+            .id("wizard-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.wizard_scroll)
+            .child(content);
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(header_area)
+            .child(self.with_scrollbar("wizard-scroll", self.wizard_scroll.clone(), scrollable, cx))
+            .into_any_element()
     }
 
     fn render_wizard_storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2854,6 +3204,7 @@ impl AppView {
                             }
                             this.wizard.step = 1;
                             this.wizard.sub.clear();
+                            this.dir_jump_focus_pending = true;
                             this.load_dirs(cx);
                         }),
                     ),
@@ -2876,6 +3227,11 @@ impl AppView {
         let root_label = match &conn.config {
             ProtocolConfig::S3(c) => format!("{} › {}", conn.name, c.bucket),
             _ => conn.name.clone(),
+        };
+        let protocol_tag = match conn.protocol {
+            Protocol::S3 => "固定桶",
+            Protocol::Sftp => "远程路径",
+            Protocol::WebDav => "远程路径",
         };
         let path_text = if self.wizard.sub.is_empty() {
             "/（根目录）".to_string()
@@ -2903,66 +3259,147 @@ impl AppView {
             ))
         };
 
-        let mut list_children: Vec<AnyElement> = Vec::new();
-        if self.wizard.dirs_loading {
-            list_children.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .py(px(36.))
-                    .text_size(px(13.))
-                    .text_color(rgb(C_MUTED))
-                    .child("正在读取目录…")
-                    .into_any_element(),
-            );
-        } else if let Some(err) = &self.wizard.dirs_error {
-            list_children.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(C_DANGER_BORDER))
-                    .bg(rgb(C_DANGER_WASH))
-                    .text_size(px(12.))
-                    .text_color(rgb(C_DANGER))
-                    .child("目录读取失败")
-                    .child(err.clone())
-                    .into_any_element(),
-            );
-        } else if self.wizard.dirs.is_empty() {
-            list_children.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(4.))
-                    .py(px(32.))
-                    .text_size(px(13.))
-                    .text_color(rgb(C_MUTED))
-                    .child("此目录下没有子文件夹")
-                    .child("可以直接进入下一步，挂载当前目录")
-                    .into_any_element(),
-            );
+        let all_dirs = self.wizard.dirs.clone();
+        let hidden_count = all_dirs.iter().filter(|d| d.starts_with('.')).count();
+        let visible = self.visible_dirs();
+        let query = self.dir_jump_query.clone();
+        let jump_match_name = self.dir_jump_match.and_then(|i| visible.get(i).cloned());
+        let (hint_text, hint_color) = if query.is_empty() {
+            ("直接输入字母即可定位文件夹".to_string(), C_MUTED)
+        } else if let Some(name) = &jump_match_name {
+            (format!("已定位：{name}"), C_PRIMARY)
         } else {
-            for dir in self.wizard.dirs.clone() {
+            ("没有匹配的文件夹".to_string(), C_DANGER)
+        };
+
+        let jump_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .w(px(300.))
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if query.is_empty() {
+                C_CONTROL
+            } else {
+                C_PRIMARY
+            }))
+            .bg(rgb(C_RAISED))
+            .child(mono("⌕", C_MUTED))
+            .child(self.dir_jump.clone());
+
+        let hidden_toggle = toggle_switch("wiz-show-hidden", self.show_hidden_dirs).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.show_hidden_dirs = !this.show_hidden_dirs;
+                this.dir_jump_focus_pending = true;
+                this.apply_dir_jump(cx);
+            }),
+        );
+
+        let toolbar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .mt(px(10.))
+            .child(jump_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(hint_color))
+                    .child(hint_text),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(legend("显示隐藏文件夹", C_MUTED))
+                    .child(if hidden_count > 0 {
+                        badge(format!("{hidden_count} 个"), C_MUTED, false)
+                    } else {
+                        div()
+                    })
+                    .child(hidden_toggle),
+            );
+
+        let list_area: AnyElement = if self.wizard.dirs_loading {
+            div()
+                .flex()
+                .flex_1()
+                .min_h(px(0.))
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(rgb(C_MUTED))
+                .child("正在读取目录…")
+                .into_any_element()
+        } else if let Some(err) = self.wizard.dirs_error.clone() {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(C_DANGER_BORDER))
+                .bg(rgb(C_DANGER_WASH))
+                .text_size(px(12.))
+                .text_color(rgb(C_DANGER))
+                .child("目录读取失败")
+                .child(err)
+                .into_any_element()
+        } else if all_dirs.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .text_color(rgb(C_MUTED))
+                .child("此目录下没有子文件夹")
+                .child("可以直接进入下一步，挂载当前目录")
+                .into_any_element()
+        } else if visible.is_empty() {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .text_size(px(13.))
+                .text_color(rgb(C_MUTED))
+                .child(format!("此目录下有 {hidden_count} 个隐藏文件夹"))
+                .child("打开“显示隐藏文件夹”后可见")
+                .into_any_element()
+        } else {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            for (idx, dir) in visible.iter().enumerate() {
                 let d = dir.clone();
+                let is_match = self.dir_jump_match == Some(idx);
+                let is_hidden = dir.starts_with('.');
                 let row = div()
                     .id(SharedString::from(format!("wiz-dir-{}", dir)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .h(px(40.))
                     .px(px(12.))
-                    .py(px(10.))
                     .rounded(px(9.))
                     .border_1()
-                    .border_color(rgb(C_BORDER))
-                    .bg(rgb(C_RAISED))
+                    .border_color(rgb(if is_match { C_PRIMARY } else { C_BORDER }))
+                    .bg(rgb(if is_match { C_PRIMARY_WASH } else { C_RAISED }))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(C_PRIMARY_WASH)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2976,21 +3413,51 @@ impl AppView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(mono("▸", C_PRIMARY))
+                            .child(mono(
+                                if is_match {
+                                    "●"
+                                } else if is_hidden {
+                                    "·"
+                                } else {
+                                    "▸"
+                                },
+                                if is_match { C_PRIMARY } else { C_MUTED },
+                            ))
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight(500.))
-                                    .child(dir),
+                                    .font_weight(FontWeight(if is_match { 600. } else { 500. }))
+                                    .child(dir.clone()),
                             ),
                     )
-                    .child(legend("进入 ›", C_MUTED));
-                list_children.push(row.into_any_element());
+                    .child(if is_match {
+                        badge("已定位", C_PRIMARY, true)
+                    } else if is_hidden {
+                        badge("隐藏", C_MUTED, false)
+                    } else {
+                        badge("进入 ›", C_MUTED, false)
+                    });
+                rows.push(row.into_any_element());
             }
-        }
+            let list = div()
+                .id("wiz-dir-list")
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.dir_scroll)
+                .children(rows);
+            self.with_scrollbar("wiz-dir-list", self.dir_scroll.clone(), list, cx)
+                .into_any_element()
+        };
 
         let body =
             panel()
+                .flex_1()
+                .min_h(px(0.))
                 .child(
                     div()
                         .flex()
@@ -3030,16 +3497,31 @@ impl AppView {
                         .border_1()
                         .border_color(rgb(C_BORDER))
                         .bg(rgb(C_PLASTIC_DEEP))
-                        .child(legend("当前目录", C_MUTED))
-                        .child(mono(path_text.clone(), C_FG)),
+                        .child(badge(protocol_tag, C_PRIMARY, false))
+                        .child(mono(path_text.clone(), C_FG))
+                        .child(div().flex_1())
+                        .child(legend(
+                            format!(
+                                "{} 个文件夹{}",
+                                visible.len(),
+                                if hidden_count > 0 && self.show_hidden_dirs {
+                                    format!("（含 {hidden_count} 个隐藏）")
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            C_MUTED,
+                        )),
                 )
+                .child(toolbar)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(7.))
+                        .flex_1()
+                        .min_h(px(0.))
                         .mt(px(10.))
-                        .children(list_children),
+                        .child(list_area),
                 )
                 .child(
                     div()
@@ -3047,8 +3529,8 @@ impl AppView {
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .mt(px(14.))
-                        .pt(px(12.))
+                        .mt(px(12.))
+                        .pt(px(10.))
                         .border_t_1()
                         .border_color(rgb(C_BORDER))
                         .child(
@@ -3068,13 +3550,7 @@ impl AppView {
                                 })),
                         ),
                 );
-
-        div()
-            .flex()
-            .flex_col()
-            .pt(px(14.))
-            .child(body)
-            .into_any_element()
+        body.into_any_element()
     }
 
     fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -3807,7 +4283,9 @@ impl AppView {
         self.page_shell(
             header,
             "settings-scroll",
+            self.settings_scroll.clone(),
             div().flex().flex_col().pt(px(14.)).child(column),
+            cx,
         )
     }
 }
@@ -3840,7 +4318,14 @@ impl ConnectionSummaryExt for Connection {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.dir_jump_focus_pending
+            && self.screen == Screen::MountWizard
+            && self.wizard.step == 1
+        {
+            self.dir_jump_focus_pending = false;
+            window.focus(&self.dir_jump.focus_handle(cx));
+        }
         let content: AnyElement = match self.screen {
             Screen::Mounts => self.render_mounts(cx),
             Screen::Storages => self.render_storages(cx),
