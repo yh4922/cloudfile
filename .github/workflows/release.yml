@@ -19,11 +19,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             asset: cloudfile-windows-x64.zip
             rclone_os: windows-amd64
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             asset: cloudfile-macos-arm64.zip
             rclone_os: osx-arm64
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             asset: cloudfile-macos-x64.zip
             rclone_os: osx-amd64
