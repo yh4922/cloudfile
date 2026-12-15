@@ -1,6 +1,6 @@
 use crate::config::{
     AppConfig, CacheMode, Connection, DriveType, MountPrefs, Protocol, ProtocolConfig, S3Config,
-    Secret, Settings, SftpAuth, SftpConfig, WebDavConfig,
+    Secret, SftpAuth, SftpConfig, WebDavConfig,
 };
 use crate::ui::input::TextInput;
 use crate::{autostart, logbus, mounts, rclone, secrets, update};
@@ -8,15 +8,18 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     IntoElement, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
+use std::collections::HashMap;
 use std::time::Duration;
 use update::ReleaseInfo;
 
-// Hardware Tactile（冷调现代化）配色
+// ───────────────────────── 配色（Hardware Tactile · 冷调现代化） ─────────────────────────
+
 const C_SURFACE: u32 = 0xeef0f3;
 const C_FG: u32 = 0x171a21;
 const C_RAISED: u32 = 0xfbfcfd;
 const C_MUTED: u32 = 0x5b6473;
 const C_ACCENT: u32 = 0x12805c;
+const C_ACCENT_WASH: u32 = 0xe6f3ed;
 const C_DANGER: u32 = 0xb42318;
 const C_DANGER_DEEP: u32 = 0x7a1a12;
 const C_DANGER_WASH: u32 = 0xfde8e6;
@@ -26,8 +29,9 @@ const C_PRIMARY_DEEP: u32 = 0x1b4fd1;
 const C_PRIMARY_WASH: u32 = 0xe7eefd;
 const C_PLASTIC: u32 = 0xf4f6f9;
 const C_PLASTIC_DEEP: u32 = 0xe2e6ed;
-const C_ALUMINUM: u32 = 0xd9dee6;
+const C_SIDEBAR: u32 = 0xe8ecf2;
 const C_ALUMINUM_DEEP: u32 = 0xaab3c0;
+const C_WARN: u32 = 0xa86a00;
 const WHITE: u32 = 0xffffff;
 
 fn ui_font() -> &'static str {
@@ -46,26 +50,6 @@ fn mono_font() -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Screen {
-    Mounts,
-    MountNew,
-    Storages,
-    StorageNew,
-    Settings,
-}
-
-#[derive(Clone)]
-enum UpdateState {
-    Idle,
-    Checking,
-    UpToDate,
-    Available(ReleaseInfo),
-    Downloading,
-    Ready(String),
-    Error(String),
-}
-
 #[derive(Clone, Copy)]
 enum KeyTone {
     Plastic,
@@ -73,16 +57,20 @@ enum KeyTone {
     Stop,
     Seated,
     Outline,
+    Ghost,
+    DangerGhost,
 }
 
-fn key_style(tone: KeyTone, _small: bool) -> (u32, u32, u32, u32) {
+fn key_colors(tone: KeyTone) -> (u32, u32, u32, u32) {
     // (bg, border, fg, hover bg)
     match tone {
-        KeyTone::Plastic => (C_PLASTIC, C_BORDER, C_FG, C_RAISED),
+        KeyTone::Plastic => (C_PLASTIC, C_BORDER, C_FG, 0xffffff),
         KeyTone::Run => (C_PRIMARY, C_PRIMARY_DEEP, WHITE, 0x3f79f8),
         KeyTone::Stop => (C_DANGER, C_DANGER_DEEP, WHITE, 0xc53025),
-        KeyTone::Seated => (C_PLASTIC_DEEP, C_BORDER, C_FG, C_PLASTIC_DEEP),
+        KeyTone::Seated => (C_PLASTIC_DEEP, C_PRIMARY, C_PRIMARY, C_PLASTIC_DEEP),
         KeyTone::Outline => (C_RAISED, C_PRIMARY, C_PRIMARY, C_PRIMARY_WASH),
+        KeyTone::Ghost => (C_RAISED, C_BORDER, C_MUTED, C_PLASTIC_DEEP),
+        KeyTone::DangerGhost => (C_RAISED, 0xe0a9a3, C_DANGER, C_DANGER_WASH),
     }
 }
 
@@ -93,25 +81,48 @@ fn key(
     small: bool,
 ) -> Stateful<Div> {
     let label: SharedString = label.into().into();
-    let (bg, border, fg, hover) = key_style(tone, small);
+    let (bg, border, fg, hover) = key_colors(tone);
     div()
         .id(id.into())
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(4.))
-        .h(px(if small { 28. } else { 36. }))
-        .px(px(if small { 8. } else { 11. }))
-        .rounded(px(if small { 5. } else { 6. }))
+        .gap(px(5.))
+        .h(px(if small { 30. } else { 36. }))
+        .px(px(if small { 10. } else { 14. }))
+        .rounded(px(if small { 6. } else { 8. }))
         .bg(rgb(bg))
         .border_1()
         .border_color(rgb(border))
         .text_color(rgb(fg))
-        .text_size(px(if small { 11. } else { 12. }))
+        .text_size(px(if small { 12. } else { 13. }))
         .font_weight(FontWeight(600.))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
+        .child(label)
+}
+
+fn seg(id: impl Into<SharedString>, label: impl Into<String>, selected: bool) -> Stateful<Div> {
+    let label: SharedString = label.into().into();
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(5.))
+        .flex_1()
+        .h(px(34.))
+        .rounded(px(7.))
+        .bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC }))
+        .border_1()
+        .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
+        .text_color(rgb(if selected { C_PRIMARY } else { C_MUTED }))
+        .text_size(px(12.))
+        .font_weight(FontWeight(600.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC_DEEP })))
         .child(label)
 }
 
@@ -142,8 +153,8 @@ fn badge(text: impl Into<String>, tone: u32, with_dot: bool) -> Div {
         .items_center()
         .gap(px(4.))
         .h(px(22.))
-        .px(px(6.))
-        .rounded(px(5.))
+        .px(px(7.))
+        .rounded(px(6.))
         .border_1()
         .border_color(rgb(C_BORDER))
         .bg(rgb(C_RAISED))
@@ -170,6 +181,22 @@ fn panel() -> Div {
         .p(px(16.))
 }
 
+fn icon_tile(glyph: &str, active: bool) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .size(px(34.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(rgb(if active { C_PRIMARY } else { C_BORDER }))
+        .bg(rgb(if active { C_PRIMARY_WASH } else { C_PLASTIC_DEEP }))
+        .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
+        .text_size(px(16.))
+        .child(glyph.to_string())
+}
+
 fn labeled(label: &str, input: &Entity<TextInput>) -> Div {
     div()
         .flex()
@@ -183,12 +210,12 @@ fn labeled(label: &str, input: &Entity<TextInput>) -> Div {
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(36.))
+                .h(px(38.))
                 .px(px(10.))
-                .bg(rgb(C_PLASTIC_DEEP))
+                .bg(rgb(C_PLASTIC))
                 .border_1()
                 .border_color(rgb(C_BORDER))
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .child(input.clone()),
         )
 }
@@ -207,7 +234,11 @@ fn toggle_switch(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
         .border_color(rgb(if on { C_PRIMARY_DEEP } else { C_BORDER }))
         .bg(rgb(if on { C_PRIMARY } else { C_PLASTIC_DEEP }))
         .cursor_pointer();
-    let track = if on { track.justify_end() } else { track.justify_start() };
+    let track = if on {
+        track.justify_end()
+    } else {
+        track.justify_start()
+    };
     track.child(
         div()
             .size(px(18.))
@@ -216,22 +247,6 @@ fn toggle_switch(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
             .border_1()
             .border_color(rgb(C_BORDER)),
     )
-}
-
-fn icon_tile(glyph: &str, primary: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .size(px(32.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(if primary { C_PRIMARY } else { C_BORDER }))
-        .bg(rgb(if primary { C_PRIMARY_WASH } else { C_PLASTIC_DEEP }))
-        .text_color(rgb(if primary { C_PRIMARY } else { C_MUTED }))
-        .text_size(px(15.))
-        .child(glyph.to_string())
 }
 
 fn protocol_glyph(p: Protocol) -> &'static str {
@@ -252,17 +267,17 @@ where
     std::thread::spawn(move || {
         let _ = tx.send(work());
     });
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(Duration::from_millis(50)).await;
-            match rx.try_recv() {
-                Ok(value) => {
-                    let _ = this.update(cx, |this, cx| done(this, value, cx));
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+    cx.spawn(async move |this, cx| loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(40))
+            .await;
+        match rx.try_recv() {
+            Ok(value) => {
+                let _ = this.update(cx, |this, cx| done(this, value, cx));
+                break;
             }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
         }
     })
     .detach();
@@ -271,6 +286,8 @@ where
 // ───────────────────────── 表单状态 ─────────────────────────
 
 struct StorageForm {
+    id: Option<String>,
+    protocol: Protocol,
     name: Entity<TextInput>,
     s3_endpoint: Entity<TextInput>,
     s3_region: Entity<TextInput>,
@@ -299,6 +316,8 @@ impl StorageForm {
             cx.new(|cx| TextInput::new(cx, ph, masked))
         };
         Self {
+            id: None,
+            protocol: Protocol::S3,
             name: input(cx, "例如：素材归档", false),
             s3_endpoint: input(cx, "https://s3.example.com", false),
             s3_region: input(cx, "auto", false),
@@ -349,12 +368,16 @@ impl StorageForm {
         ] {
             Self::set(cx, e, "");
         }
+        self.id = None;
+        self.protocol = Protocol::S3;
         self.s3_path_style = true;
         self.sftp_auth = SftpAuth::Password;
     }
 
     fn load(&mut self, conn: &Connection, secret: &Secret, cx: &mut App) {
         self.clear(cx);
+        self.id = Some(conn.id.clone());
+        self.protocol = conn.protocol;
         Self::set(cx, &self.name, &conn.name);
         match &conn.config {
             ProtocolConfig::S3(c) => {
@@ -385,21 +408,19 @@ impl StorageForm {
         }
     }
 
-    fn build_connection(
-        &self,
-        id: String,
-        protocol: Protocol,
-        existing_prefs: Option<MountPrefs>,
-        cx: &App,
-    ) -> Connection {
+    fn build_connection(&self, id: String, existing_prefs: Option<MountPrefs>, cx: &App) -> Connection {
         let val = |e: &Entity<TextInput>| e.read(cx).value().trim().to_string();
         let name = val(&self.name);
-        let config = match protocol {
+        let config = match self.protocol {
             Protocol::S3 => ProtocolConfig::S3(S3Config {
                 endpoint: val(&self.s3_endpoint),
                 region: {
                     let r = val(&self.s3_region);
-                    if r.is_empty() { "auto".to_string() } else { r }
+                    if r.is_empty() {
+                        "auto".to_string()
+                    } else {
+                        r
+                    }
                 },
                 bucket: val(&self.s3_bucket),
                 prefix: val(&self.s3_prefix),
@@ -421,15 +442,15 @@ impl StorageForm {
         Connection {
             id,
             name,
-            protocol,
+            protocol: self.protocol,
             config,
             mount: existing_prefs.unwrap_or_default(),
         }
     }
 
-    fn build_secret(&self, protocol: Protocol, cx: &App) -> Secret {
+    fn build_secret(&self, cx: &App) -> Secret {
         let val = |e: &Entity<TextInput>| e.read(cx).value().trim().to_string();
-        match protocol {
+        match self.protocol {
             Protocol::S3 => Secret {
                 access_key: val(&self.s3_access_key),
                 secret_key: val(&self.s3_secret_key),
@@ -449,6 +470,50 @@ impl StorageForm {
     }
 }
 
+struct WizardState {
+    step: usize,
+    storage_id: Option<String>,
+    sub: String,
+    edit_id: Option<String>,
+    dirs: Vec<String>,
+    dirs_loading: bool,
+    dirs_error: Option<String>,
+    dir_request: u64,
+    read_only: bool,
+    cache: CacheMode,
+    drive_type: DriveType,
+    win_drive: Option<String>,
+    mac_path: Entity<TextInput>,
+    busy: bool,
+}
+
+#[derive(Clone)]
+enum StorageTest {
+    Testing,
+    Ok(u128),
+    Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Mounts,
+    Storages,
+    Settings,
+    StorageForm,
+    MountWizard,
+}
+
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading,
+    Ready(String),
+    Error(String),
+}
+
 struct EngineInfo {
     version: Option<String>,
     winfsp: bool,
@@ -462,35 +527,21 @@ pub struct AppView {
     screen: Screen,
     config: AppConfig,
     mounts: Vec<mounts::MountSpec>,
-    selected_mount: Option<String>,
-    selected_storage: Option<String>,
     logs: Vec<logbus::LogEntry>,
     last_log_seq: u64,
     form: StorageForm,
-    editing_storage_id: Option<String>,
-    storage_protocol: Protocol,
-    storage_busy: bool,
-    // 创建挂载
-    mount_storage: Option<String>,
-    mount_sub: String,
-    mount_edit_id: Option<String>,
-    mount_read_only: bool,
-    mount_cache: CacheMode,
-    mount_drive_type: DriveType,
-    mount_win_drive: Option<String>,
-    mount_mac_path: Entity<TextInput>,
-    mount_dirs: Vec<String>,
-    mount_dirs_loading: bool,
-    mount_dirs_error: Option<String>,
-    dir_request: u64,
-    mount_busy: bool,
-    // 设置
+    form_status: Option<(String, bool)>,
+    form_testing: bool,
+    storage_tests: HashMap<String, StorageTest>,
+    wizard: WizardState,
     mac_root_input: Entity<TextInput>,
     autostart: bool,
     engine: EngineInfo,
     update: UpdateState,
     update_busy: bool,
     status: Option<(String, bool)>,
+    confirm_delete: Option<String>,
+    confirm_remove: Option<String>,
 }
 
 impl Focusable for AppView {
@@ -513,7 +564,7 @@ impl AppView {
             i.set_value(&mac_root, cx);
             i
         });
-        let mount_mac_path = cx.new(|cx| TextInput::new(cx, "默认 ~/CloudFile/<挂载名>", false));
+        let mac_path = cx.new(|cx| TextInput::new(cx, "留空则使用默认路径", false));
         let engine = EngineInfo {
             version: rclone::rclone_version(),
             winfsp: mounts::winfsp_installed(),
@@ -525,50 +576,58 @@ impl AppView {
         let default_cache = config.settings.default_cache;
         let default_drive_type = config.settings.default_drive_type;
         let auto_check = config.settings.auto_check_update;
-        let initial_mounts_for_restore = saved_mounts.clone();
+        let restore_specs = saved_mounts.clone();
 
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             screen: Screen::Mounts,
             config,
-            selected_mount: saved_mounts.first().map(|m| m.id.clone()),
-            selected_storage: first_storage.clone(),
             mounts: saved_mounts,
             logs,
             last_log_seq,
             form,
-            editing_storage_id: None,
-            storage_protocol: Protocol::S3,
-            storage_busy: false,
-            mount_storage: first_storage,
-            mount_sub: String::new(),
-            mount_edit_id: None,
-            mount_read_only: default_read_only,
-            mount_cache: default_cache,
-            mount_drive_type: default_drive_type,
-            mount_win_drive: None,
-            mount_mac_path,
-            mount_dirs: Vec::new(),
-            mount_dirs_loading: false,
-            mount_dirs_error: None,
-            dir_request: 0,
-            mount_busy: false,
+            form_status: None,
+            form_testing: false,
+            storage_tests: HashMap::new(),
+            wizard: WizardState {
+                step: 0,
+                storage_id: first_storage,
+                sub: String::new(),
+                edit_id: None,
+                dirs: Vec::new(),
+                dirs_loading: false,
+                dirs_error: None,
+                dir_request: 0,
+                read_only: default_read_only,
+                cache: default_cache,
+                drive_type: default_drive_type,
+                win_drive: None,
+                mac_path,
+                busy: false,
+            },
             mac_root_input,
             autostart: autostart_on,
             engine,
             update: UpdateState::Idle,
             update_busy: false,
             status: None,
+            confirm_delete: None,
+            confirm_remove: None,
         };
 
         // 日志轮询
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(350)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
             let alive = this
                 .update(cx, |this, cx| {
                     let entries = logbus::since(this.last_log_seq);
                     if !entries.is_empty() {
-                        this.last_log_seq = entries.last().map(|e| e.seq).unwrap_or(this.last_log_seq);
+                        this.last_log_seq = entries
+                            .last()
+                            .map(|e| e.seq)
+                            .unwrap_or(this.last_log_seq);
                         this.logs.extend(entries);
                         if this.logs.len() > 300 {
                             let overflow = this.logs.len() - 300;
@@ -584,16 +643,15 @@ impl AppView {
         })
         .detach();
 
-        // 启动时恢复上次的挂载（后台线程）
-        if !initial_mounts_for_restore.is_empty() && rclone::rclone_path().is_some() {
-            let specs = initial_mounts_for_restore;
+        // 启动时恢复上次保存的挂载
+        if !restore_specs.is_empty() && rclone::rclone_path().is_some() {
             let conns = view.config.connections.clone();
             let settings = view.config.settings.clone();
             spawn_bg(
                 cx,
                 move || {
                     let mut out = Vec::new();
-                    for spec in specs {
+                    for spec in restore_specs {
                         if let Some(conn) = conns.iter().find(|c| c.id == spec.storage_id) {
                             let secret = secrets::load(&conn.id).unwrap_or_default();
                             let res = mounts::mount(&spec, conn, &secret, &settings);
@@ -627,8 +685,7 @@ impl AppView {
     }
 
     fn set_status(&mut self, ok: bool, msg: impl Into<String>, cx: &mut Context<Self>) {
-        let msg = msg.into();
-        self.status = Some((msg.clone(), ok));
+        self.status = Some((msg.into(), ok));
         cx.notify();
     }
 
@@ -639,68 +696,59 @@ impl AppView {
             .unwrap_or_else(|| "（已删除的云存储）".to_string())
     }
 
-    fn goto(&mut self, screen: Screen, cx: &mut Context<Self>) {
-        self.screen = screen;
+    fn reset_wizard_defaults(&mut self, cx: &mut Context<Self>) {
+        let s = self.config.settings.clone();
+        self.wizard.step = 0;
+        self.wizard.sub.clear();
+        self.wizard.edit_id = None;
+        self.wizard.dirs.clear();
+        self.wizard.dirs_error = None;
+        self.wizard.dirs_loading = false;
+        self.wizard.busy = false;
+        self.wizard.read_only = s.default_read_only;
+        self.wizard.cache = s.default_cache;
+        self.wizard.drive_type = s.default_drive_type;
+        self.wizard.win_drive = None;
+        self.wizard.mac_path.update(cx, |i, cx| i.set_value("", cx));
+    }
+
+    // ───────────── 云存储 ─────────────
+
+    fn open_new_storage(&mut self, cx: &mut Context<Self>) {
+        self.form.clear(cx);
+        self.form_status = None;
+        self.screen = Screen::StorageForm;
         self.status = None;
-        match screen {
-            Screen::Storages => {
-                if self.editing_storage_id.is_none() {
-                    if let Some(conn) = self.config.connections.first().cloned() {
-                        self.load_storage_into_form(&conn.id, cx);
-                        self.storage_protocol = conn.protocol;
-                    } else {
-                        self.selected_storage = None;
-                    }
-                }
-            }
-            Screen::StorageNew => {
-                self.editing_storage_id = None;
-                self.selected_storage = None;
-                self.storage_protocol = Protocol::S3;
-                self.form.clear(cx);
-            }
-            Screen::MountNew => {
-                if self.mount_storage.is_none() {
-                    self.mount_storage = self.config.connections.first().map(|c| c.id.clone());
-                }
-                if self.mount_edit_id.is_none() {
-                    self.mount_sub.clear();
-                }
-                self.load_dirs(cx);
-            }
-            _ => {}
-        }
         cx.notify();
     }
 
-    fn load_storage_into_form(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn open_edit_storage(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(conn) = self.config.connection(id).cloned() {
             let secret = secrets::load(id).unwrap_or_default();
             self.form.load(&conn, &secret, cx);
-            self.editing_storage_id = Some(id.to_string());
-            self.selected_storage = Some(id.to_string());
-            self.storage_protocol = conn.protocol;
+            self.form_status = None;
+            self.screen = Screen::StorageForm;
+            self.status = None;
+            cx.notify();
         }
     }
 
-    // ───────────── 云存储 CRUD ─────────────
-
-    fn save_storage(&mut self, creating: bool, cx: &mut Context<Self>) {
-        let id = self
-            .editing_storage_id
+    fn save_storage(&mut self, cx: &mut Context<Self>) {
+        let editing = self.form.id.clone();
+        let id = editing
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
         let prefs = self.config.connection(&id).map(|c| c.mount.clone());
-        let conn = self
-            .form
-            .build_connection(id.clone(), self.storage_protocol, prefs, cx);
+        let conn = self.form.build_connection(id.clone(), prefs, cx);
         if let Err(e) = mounts::validate_connection(&conn) {
-            self.set_status(false, format!("无法保存：{e}"), cx);
+            self.form_status = Some((format!("无法保存：{e}"), false));
+            cx.notify();
             return;
         }
-        let secret = self.form.build_secret(self.storage_protocol, cx);
+        let secret = self.form.build_secret(cx);
         if let Err(e) = secrets::store(&conn.id, &secret) {
-            self.set_status(false, format!("无法保存凭据：{e}"), cx);
+            self.form_status = Some((format!("无法保存凭据：{e}"), false));
+            cx.notify();
             return;
         }
         if let Some(existing) = self.config.connection_mut(&conn.id) {
@@ -709,55 +757,57 @@ impl AppView {
             self.config.connections.push(conn.clone());
         }
         if let Err(e) = self.config.save() {
-            self.set_status(false, e, cx);
+            self.form_status = Some((e, false));
+            cx.notify();
             return;
         }
-        self.selected_storage = Some(conn.id.clone());
-        self.editing_storage_id = Some(conn.id.clone());
-        let msg = format!("已保存云存储「{}」", conn.name);
+        let msg = if editing.is_some() {
+            format!("已保存云存储「{}」", conn.name)
+        } else {
+            format!("已新建云存储「{}」", conn.name)
+        };
         logbus::push("system", "INFO", msg.clone());
+        self.storage_tests.remove(&conn.id);
+        self.screen = Screen::Storages;
         self.status = Some((msg, true));
-        if creating {
-            self.screen = Screen::Storages;
-        }
         cx.notify();
     }
 
-    fn test_current_storage(&mut self, cx: &mut Context<Self>) {
-        if self.storage_busy {
+    fn test_form_storage(&mut self, cx: &mut Context<Self>) {
+        if self.form_testing {
             return;
         }
         let id = self
-            .editing_storage_id
+            .form
+            .id
             .clone()
             .unwrap_or_else(|| "new".to_string());
-        let conn = self
-            .form
-            .build_connection(id, self.storage_protocol, None, cx);
+        let conn = self.form.build_connection(id, None, cx);
         if let Err(e) = mounts::validate_connection(&conn) {
-            self.set_status(false, format!("无法测试：{e}"), cx);
+            self.form_status = Some((format!("无法测试：{e}"), false));
+            cx.notify();
             return;
         }
-        let secret = self.form.build_secret(self.storage_protocol, cx);
+        let secret = self.form.build_secret(cx);
         let name = conn.name.clone();
-        self.storage_busy = true;
-        self.status = Some(("正在测试连接…".into(), true));
+        self.form_testing = true;
+        self.form_status = Some(("正在测试连接…".into(), true));
         cx.notify();
         spawn_bg(
             cx,
             move || rclone::test_connection(&conn, &secret),
             move |this, res, cx| {
-                this.storage_busy = false;
+                this.form_testing = false;
                 match res {
                     Ok(ms) => {
-                        let msg = format!("连接成功 · {ms} ms · 可以访问");
+                        let msg = format!("连接成功 · {ms} ms");
                         logbus::push(&name, "INFO", msg.clone());
-                        this.status = Some((msg, true));
+                        this.form_status = Some((msg, true));
                     }
                     Err(e) => {
                         let msg = format!("连接失败：{e}");
                         logbus::push(&name, "ERROR", msg.clone());
-                        this.status = Some((msg, false));
+                        this.form_status = Some((msg, false));
                     }
                 }
                 cx.notify();
@@ -765,13 +815,43 @@ impl AppView {
         );
     }
 
-    fn delete_selected_storage(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_storage.clone() else {
-            self.set_status(false, "请先选择一个云存储", cx);
+    fn test_storage(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self.config.connection(id).cloned() else {
             return;
         };
-        let name = self.storage_name(&id);
-        // 卸载并移除基于它的挂载
+        self.storage_tests
+            .insert(id.to_string(), StorageTest::Testing);
+        cx.notify();
+        let key = id.to_string();
+        spawn_bg(
+            cx,
+            {
+                let conn = conn.clone();
+                move || {
+                    let secret = secrets::load(&conn.id).unwrap_or_default();
+                    rclone::test_connection(&conn, &secret)
+                }
+            },
+            move |this, res, cx| {
+                let name = this.storage_name(&key);
+                match res {
+                    Ok(ms) => {
+                        logbus::push(&name, "INFO", format!("连接成功 · {ms} ms"));
+                        this.storage_tests.insert(key.clone(), StorageTest::Ok(ms));
+                    }
+                    Err(e) => {
+                        logbus::push(&name, "ERROR", format!("连接失败：{e}"));
+                        this.storage_tests
+                            .insert(key.clone(), StorageTest::Failed(e));
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn delete_storage(&mut self, id: &str, cx: &mut Context<Self>) {
+        let name = self.storage_name(id);
         let affected: Vec<String> = self
             .mounts
             .iter()
@@ -791,45 +871,47 @@ impl AppView {
         }
         self.mounts.retain(|m| m.storage_id != id);
         let _ = mounts::save_mounts(&self.mounts);
-        let _ = secrets::delete(&id);
+        let _ = secrets::delete(id);
         self.config.connections.retain(|c| c.id != id);
         if let Err(e) = self.config.save() {
             self.set_status(false, e, cx);
             return;
         }
-        self.editing_storage_id = None;
-        self.selected_storage = None;
-        if let Some(next) = self.config.connections.first().cloned() {
-            self.load_storage_into_form(&next.id, cx);
-        } else {
+        self.storage_tests.remove(id);
+        if self.form.id.as_deref() == Some(id) {
             self.form.clear(cx);
         }
-        let msg = format!("已删除云存储「{name}」");
+        if self.wizard.storage_id.as_deref() == Some(id) {
+            self.wizard.storage_id = self.config.connections.first().map(|c| c.id.clone());
+        }
+        let msg = format!("已删除云存储「{name}」及其挂载配置");
         logbus::push("system", "INFO", msg.clone());
+        self.screen = Screen::Storages;
         self.status = Some((msg, true));
         cx.notify();
     }
 
-    // ───────────── 挂载管理 ─────────────
+    // ───────────── 挂载向导 ─────────────
 
     fn load_dirs(&mut self, cx: &mut Context<Self>) {
-        self.dir_request += 1;
-        let req = self.dir_request;
+        self.wizard.dir_request += 1;
+        let req = self.wizard.dir_request;
         let Some(conn) = self
-            .mount_storage
+            .wizard
+            .storage_id
             .as_ref()
             .and_then(|id| self.config.connection(id))
             .cloned()
         else {
-            self.mount_dirs.clear();
-            self.mount_dirs_error = None;
-            self.mount_dirs_loading = false;
+            self.wizard.dirs.clear();
+            self.wizard.dirs_error = None;
+            self.wizard.dirs_loading = false;
             cx.notify();
             return;
         };
-        let sub = self.mount_sub.clone();
-        self.mount_dirs_loading = true;
-        self.mount_dirs_error = None;
+        let sub = self.wizard.sub.clone();
+        self.wizard.dirs_loading = true;
+        self.wizard.dirs_error = None;
         cx.notify();
         spawn_bg(
             cx,
@@ -838,18 +920,18 @@ impl AppView {
                 rclone::list_dirs(&conn, &secret, &sub)
             },
             move |this, res, cx| {
-                if this.dir_request != req {
+                if this.wizard.dir_request != req {
                     return;
                 }
-                this.mount_dirs_loading = false;
+                this.wizard.dirs_loading = false;
                 match res {
                     Ok(dirs) => {
-                        this.mount_dirs = dirs;
-                        this.mount_dirs_error = None;
+                        this.wizard.dirs = dirs;
+                        this.wizard.dirs_error = None;
                     }
                     Err(e) => {
-                        this.mount_dirs.clear();
-                        this.mount_dirs_error = Some(e);
+                        this.wizard.dirs.clear();
+                        this.wizard.dirs_error = Some(e);
                     }
                 }
                 cx.notify();
@@ -857,84 +939,51 @@ impl AppView {
         );
     }
 
-    fn start_mount(&mut self, storage_id: Option<String>, cx: &mut Context<Self>) {
-        self.mount_edit_id = None;
-        self.mount_sub.clear();
-        self.mount_read_only = self.config.settings.default_read_only;
-        self.mount_cache = self.config.settings.default_cache;
-        self.mount_drive_type = self.config.settings.default_drive_type;
-        self.mount_win_drive = None;
-        self.mount_mac_path.update(cx, |i, cx| i.set_value("", cx));
-        self.mount_storage = storage_id.or_else(|| self.config.connections.first().map(|c| c.id.clone()));
-        self.screen = Screen::MountNew;
+    fn open_new_mount(&mut self, preset_storage: Option<String>, cx: &mut Context<Self>) {
+        self.reset_wizard_defaults(cx);
+        self.wizard.storage_id =
+            preset_storage.or_else(|| self.config.connections.first().map(|c| c.id.clone()));
+        self.wizard.step = 0;
+        self.screen = Screen::MountWizard;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn open_mount_from_storage(&mut self, storage_id: String, cx: &mut Context<Self>) {
+        self.reset_wizard_defaults(cx);
+        self.wizard.storage_id = Some(storage_id);
+        self.wizard.step = 1;
+        self.screen = Screen::MountWizard;
         self.status = None;
         self.load_dirs(cx);
     }
 
-    fn edit_mount(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn open_edit_mount(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(spec) = self.mounts.iter().find(|m| m.id == id).cloned() else {
             return;
         };
-        self.mount_edit_id = Some(spec.id.clone());
-        self.mount_storage = Some(spec.storage_id.clone());
-        self.mount_sub = spec.path.clone();
-        self.mount_read_only = spec.prefs.read_only;
-        self.mount_cache = spec.prefs.cache_mode;
-        self.mount_drive_type = spec.prefs.drive_type;
-        self.mount_win_drive = spec.prefs.win_drive.clone();
+        self.reset_wizard_defaults(cx);
+        self.wizard.edit_id = Some(spec.id.clone());
+        self.wizard.storage_id = Some(spec.storage_id.clone());
+        self.wizard.sub = spec.path.clone();
+        self.wizard.read_only = spec.prefs.read_only;
+        self.wizard.cache = spec.prefs.cache_mode;
+        self.wizard.drive_type = spec.prefs.drive_type;
+        self.wizard.win_drive = spec.prefs.win_drive.clone();
         let mac = spec.prefs.mac_path.clone().unwrap_or_default();
-        self.mount_mac_path.update(cx, |i, cx| i.set_value(&mac, cx));
-        self.screen = Screen::MountNew;
+        self.wizard.mac_path.update(cx, |i, cx| i.set_value(&mac, cx));
+        self.wizard.step = 2;
+        self.screen = Screen::MountWizard;
         self.status = None;
         self.load_dirs(cx);
     }
 
-    fn mount_spec(&mut self, spec: mounts::MountSpec, cx: &mut Context<Self>) {
-        if self.mount_busy {
+    fn confirm_wizard(&mut self, cx: &mut Context<Self>) {
+        if self.wizard.busy {
             return;
         }
-        let Some(conn) = self.config.connection(&spec.storage_id).cloned() else {
-            self.set_status(false, "所属云存储已不存在", cx);
-            return;
-        };
-        let settings = self.config.settings.clone();
-        let spec_id = spec.id.clone();
-        let label = spec.label.clone();
-        self.mount_busy = true;
-        self.status = Some((format!("正在挂载「{label}」…"), true));
-        cx.notify();
-        spawn_bg(
-            cx,
-            move || {
-                let secret = secrets::load(&conn.id).unwrap_or_default();
-                mounts::mount(&spec, &conn, &secret, &settings)
-            },
-            move |this, res, cx| {
-                this.mount_busy = false;
-                match res {
-                    Ok(target) => {
-                        if let Some(m) = this.mounts.iter_mut().find(|m| m.id == spec_id) {
-                            m.target = Some(target.clone());
-                        }
-                        let _ = mounts::save_mounts(&this.mounts);
-                        this.selected_mount = Some(spec_id.clone());
-                        this.status = Some((format!("「{label}」已挂载到 {target}"), true));
-                        this.screen = Screen::Mounts;
-                    }
-                    Err(e) => {
-                        this.status = Some((format!("挂载失败：{e}"), false));
-                    }
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn confirm_new_mount(&mut self, cx: &mut Context<Self>) {
-        if self.mount_busy {
-            return;
-        }
-        let Some(storage_id) = self.mount_storage.clone() else {
+        let Some(storage_id) = self.wizard.storage_id.clone() else {
+            self.wizard.step = 0;
             self.set_status(false, "请先选择云存储", cx);
             return;
         };
@@ -942,23 +991,28 @@ impl AppView {
             self.set_status(false, "所选云存储不存在", cx);
             return;
         };
-        let label = mounts::make_label(&conn.name, &self.mount_sub);
-        let mac_path = self.mount_mac_path.read(cx).value().trim().to_string();
+        let label = mounts::make_label(&conn.name, &self.wizard.sub);
+        let mac_path = self.wizard.mac_path.read(cx).value().trim().to_string();
         let prefs = MountPrefs {
-            read_only: self.mount_read_only,
-            cache_mode: self.mount_cache,
-            drive_type: self.mount_drive_type,
-            win_drive: self.mount_win_drive.clone(),
-            mac_path: if mac_path.is_empty() { None } else { Some(mac_path) },
+            read_only: self.wizard.read_only,
+            cache_mode: self.wizard.cache,
+            drive_type: self.wizard.drive_type,
+            win_drive: self.wizard.win_drive.clone(),
+            mac_path: if mac_path.is_empty() {
+                None
+            } else {
+                Some(mac_path)
+            },
         };
         let id = self
-            .mount_edit_id
+            .wizard
+            .edit_id
             .clone()
             .unwrap_or_else(mounts::new_id);
         let spec = mounts::MountSpec {
             id: id.clone(),
             storage_id: storage_id.clone(),
-            path: self.mount_sub.clone(),
+            path: self.wizard.sub.clone(),
             label,
             prefs,
             target: None,
@@ -978,7 +1032,47 @@ impl AppView {
         self.mount_spec(spec, cx);
     }
 
-    fn toggle_mount_running(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn mount_spec(&mut self, spec: mounts::MountSpec, cx: &mut Context<Self>) {
+        if self.wizard.busy {
+            return;
+        }
+        let Some(conn) = self.config.connection(&spec.storage_id).cloned() else {
+            self.set_status(false, "所属云存储已不存在", cx);
+            return;
+        };
+        let settings = self.config.settings.clone();
+        let spec_id = spec.id.clone();
+        let label = spec.label.clone();
+        self.wizard.busy = true;
+        self.status = Some((format!("正在挂载「{label}」…"), true));
+        cx.notify();
+        spawn_bg(
+            cx,
+            move || {
+                let secret = secrets::load(&conn.id).unwrap_or_default();
+                mounts::mount(&spec, &conn, &secret, &settings)
+            },
+            move |this, res, cx| {
+                this.wizard.busy = false;
+                match res {
+                    Ok(target) => {
+                        if let Some(m) = this.mounts.iter_mut().find(|m| m.id == spec_id) {
+                            m.target = Some(target.clone());
+                        }
+                        let _ = mounts::save_mounts(&this.mounts);
+                        this.screen = Screen::Mounts;
+                        this.status = Some((format!("「{label}」已挂载到 {target}"), true));
+                    }
+                    Err(e) => {
+                        this.status = Some((format!("挂载失败：{e}"), false));
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn toggle_mount(&mut self, id: &str, cx: &mut Context<Self>) {
         if mounts::is_running(id) {
             let label = self
                 .mounts
@@ -1012,14 +1106,12 @@ impl AppView {
         }
         self.mounts.retain(|m| m.id != id);
         let _ = mounts::save_mounts(&self.mounts);
-        if self.selected_mount.as_deref() == Some(id) {
-            self.selected_mount = self.mounts.first().map(|m| m.id.clone());
-        }
+        self.screen = Screen::Mounts;
         self.status = Some(("已移除该挂载配置".into(), true));
         cx.notify();
     }
 
-    // ───────────── 更新 ─────────────
+    // ───────────── 更新与设置 ─────────────
 
     fn check_update(&mut self, cx: &mut Context<Self>) {
         if self.update_busy {
@@ -1028,19 +1120,15 @@ impl AppView {
         self.update_busy = true;
         self.update = UpdateState::Checking;
         cx.notify();
-        spawn_bg(
-            cx,
-            update::check,
-            |this, res, cx| {
-                this.update_busy = false;
-                this.update = match res {
-                    Ok(Some(info)) => UpdateState::Available(info),
-                    Ok(None) => UpdateState::UpToDate,
-                    Err(e) => UpdateState::Error(e),
-                };
-                cx.notify();
-            },
-        );
+        spawn_bg(cx, update::check, |this, res, cx| {
+            this.update_busy = false;
+            this.update = match res {
+                Ok(Some(info)) => UpdateState::Available(info),
+                Ok(None) => UpdateState::UpToDate,
+                Err(e) => UpdateState::Error(e),
+            };
+            cx.notify();
+        });
     }
 
     fn download_update(&mut self, info: ReleaseInfo, cx: &mut Context<Self>) {
@@ -1067,249 +1155,825 @@ impl AppView {
         );
     }
 
-    // ───────────── 渲染：外壳 ─────────────
+    // ───────────── 渲染：侧栏 ─────────────
 
-    fn subtitle(&self) -> &'static str {
-        match self.screen {
-            Screen::Mounts => "云存储挂载",
-            Screen::MountNew => "创建挂载",
-            Screen::Storages => "云存储连接",
-            Screen::StorageNew => "新建云存储",
-            Screen::Settings => "设置与更新",
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let running = self.mounts.iter().filter(|m| mounts::is_running(&m.id)).count();
+        let nav_items = [
+            (Screen::Mounts, "▣", "挂载", Some(format!("{running}"))),
+            (
+                Screen::Storages,
+                "▤",
+                "云存储",
+                Some(format!("{}", self.config.connections.len())),
+            ),
+            (Screen::Settings, "⚙", "设置", None),
+        ];
+        let current = match self.screen {
+            Screen::Mounts | Screen::MountWizard => Screen::Mounts,
+            Screen::Storages | Screen::StorageForm => Screen::Storages,
+            Screen::Settings => Screen::Settings,
+        };
+        let mut nav = div().flex().flex_col().gap(px(6.));
+        for (screen, glyph, label, count) in nav_items {
+            let active = current == screen;
+            let mut row = div()
+                .id(SharedString::from(format!("nav-{}", label)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .h(px(38.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(rgb(if active { C_RAISED } else { C_SIDEBAR }))
+                .border_1()
+                .border_color(rgb(if active { C_BORDER } else { C_SIDEBAR }))
+                .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
+                .text_size(px(13.))
+                .font_weight(FontWeight(600.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(C_RAISED)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.screen = screen;
+                    this.status = None;
+                    cx.notify();
+                }))
+                .child(div().w(px(18.)).text_size(px(14.)).child(glyph.to_string()))
+                .child(div().flex_1().child(label.to_string()));
+            if let Some(c) = count {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(mono_font())
+                        .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
+                        .child(c),
+                );
+            }
+            nav = nav.child(row);
         }
-    }
 
-    fn power(&self) -> (&'static str, u32) {
-        match self.screen {
-            Screen::Mounts | Screen::Storages => ("运行中", C_PRIMARY),
-            Screen::MountNew | Screen::StorageNew => ("编辑中", C_ALUMINUM_DEEP),
-            Screen::Settings => ("v0.1.0", C_PRIMARY),
-        }
-    }
+        let rclone_text = self
+            .engine
+            .version
+            .clone()
+            .unwrap_or_else(|| "未找到".to_string());
+        let driver_line = if cfg!(windows) {
+            if self.engine.winfsp {
+                ("WinFsp 已就绪", C_ACCENT)
+            } else {
+                ("WinFsp 未安装", C_DANGER)
+            }
+        } else if cfg!(target_os = "macos") {
+            if self.engine.fuse_t {
+                ("FUSE-T 已就绪", C_ACCENT)
+            } else {
+                ("FUSE-T 首次挂载自动安装", C_MUTED)
+            }
+        } else {
+            ("平台驱动", C_MUTED)
+        };
 
-    fn render_nameplate(&self) -> Div {
-        let (power_text, power_color) = self.power();
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
+            .w(px(204.))
+            .flex_none()
+            .bg(rgb(C_SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(C_BORDER))
             .px(px(12.))
-            .py(px(8.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(C_ALUMINUM_DEEP))
-            .bg(rgb(C_ALUMINUM))
+            .py(px(14.))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(9.))
+                    .px(px(4.))
+                    .mb(px(16.))
                     .child(icon_tile("☁", true))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(1.))
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(15.))
                                     .font_weight(FontWeight(600.))
-                                    .text_color(rgb(C_FG))
-                                    .child("CLOUDFILE-1"),
+                                    .child("CloudFile"),
                             )
-                            .child(legend(self.subtitle(), C_MUTED)),
+                            .child(legend("云存储挂载", C_MUTED)),
                     ),
             )
+            .child(nav)
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
                     .gap(px(6.))
-                    .child(div().size(px(8.)).rounded(px(4.)).bg(rgb(power_color)))
-                    .child(legend(power_text, C_MUTED)),
+                    .mt_auto()
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(C_BORDER))
+                    .bg(rgb(C_RAISED))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if self.engine.version.is_some() {
+                                        C_ACCENT
+                                    } else {
+                                        C_DANGER
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(if self.engine.version.is_some() {
+                                        "引擎就绪"
+                                    } else {
+                                        "引擎缺失"
+                                    }),
+                            ),
+                    )
+                    .child(mono(format!("rclone {rclone_text}"), C_MUTED))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(driver_line.1))
+                            .child(driver_line.0),
+                    )
+                    .child(div().h(px(1.)).bg(rgb(C_BORDER)).my(px(2.)))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(C_MUTED))
+                            .child("凭据保存在系统钥匙串"),
+                    ),
             )
     }
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> Div {
-        let items = [
-            (Screen::Storages, "▤ 云存储", "nav-storages"),
-            (Screen::Mounts, "▣ 挂载", "nav-mounts"),
-            (Screen::Settings, "⚙ 设置", "nav-settings"),
-        ];
-        let current = match self.screen {
-            Screen::Mounts | Screen::MountNew => Some(Screen::Mounts),
-            Screen::Storages | Screen::StorageNew => Some(Screen::Storages),
-            Screen::Settings => Some(Screen::Settings),
-        };
-        let mut tabs = div().flex().flex_row().items_center().gap(px(8.));
-        for (screen, label, id) in items {
-            let selected = current == Some(screen);
-            let (bg, border, fg, hover) = if selected {
-                key_style(KeyTone::Seated, false)
-            } else {
-                key_style(KeyTone::Plastic, false)
-            };
-            let btn = div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(36.))
-                .w(px(112.))
-                .rounded(px(6.))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(if selected { C_PRIMARY } else { border }))
-                .text_color(rgb(if selected { C_PRIMARY } else { fg }))
-                .text_size(px(12.))
-                .font_weight(FontWeight(600.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb(hover)))
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.goto(screen, cx);
-                }));
-            tabs = tabs.child(btn);
-        }
+    // ───────────── 渲染：通用部件 ─────────────
 
-        let rclone = self.engine.version.clone().unwrap_or_else(|| "未找到".into());
-        div()
+    fn render_header(&self, title: &str, subtitle: &str, action: Option<AnyElement>) -> Div {
+        let mut row = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .mt(px(12.))
-            .mb(px(12.))
-            .child(tabs)
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(badge("引擎就绪", C_ACCENT, true))
-                    .child(legend(format!("rclone {rclone}"), C_MUTED))
-                    .child(legend(format!("v{}", update::CURRENT_VERSION), C_MUTED)),
-            )
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight(600.))
+                            .child(title.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child(subtitle.to_string()),
+                    ),
+            );
+        if let Some(a) = action {
+            row = row.child(a);
+        }
+        row
     }
 
-    fn render_footer(&self) -> Div {
-        let hint = if let Some((msg, ok)) = &self.status {
-            let color = if *ok { C_ACCENT } else { C_DANGER };
+    fn render_status_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, ok) = self.status.clone()?;
+        let (fg, bg, border) = if ok {
+            (C_ACCENT, C_ACCENT_WASH, 0x9fd3c0)
+        } else {
+            (C_DANGER, C_DANGER_WASH, 0xe0a9a3)
+        };
+        Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
-                .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(color)))
-                .child(div().text_size(px(12.)).text_color(rgb(color)).child(msg.clone()))
-                .into_any_element()
-        } else {
-            let text = match self.screen {
-                Screen::MountNew | Screen::Mounts => "先创建云存储，再选择其下的目录挂载",
-                Screen::Storages | Screen::StorageNew => "密钥保存在系统钥匙串，不写入配置文件",
-                Screen::Settings => "配置与密钥只保存在本机",
-            };
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(C_MUTED))
-                .child(text)
-                .into_any_element()
-        };
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .mt(px(10.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(rgb(C_BORDER))
-            .child(hint)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(C_MUTED))
-                    .child(format!("硬件 {}-{} · 凭据存于系统钥匙串", std::env::consts::OS, std::env::consts::ARCH)),
-            )
+                .gap(px(8.))
+                .mt(px(12.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(border))
+                .bg(rgb(bg))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .text_color(rgb(fg))
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .id("status-dismiss")
+                        .px(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(fg))
+                        .cursor_pointer()
+                        .child("关闭 ×")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.status = None;
+                            cx.notify();
+                        })),
+                ),
+        )
     }
 
-    fn render_storage_form(&mut self, creating: bool, cx: &mut Context<Self>) -> Div {
-        let protocol = self.storage_protocol;
-        let title = if creating {
-            "新建云存储".to_string()
-        } else {
-            let name = self.form.name.read(cx).value();
-            if name.trim().is_empty() { "连接配置".to_string() } else { name }
-        };
+    // ───────────── 渲染：挂载页 ─────────────
 
-        let mut head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .mb(px(10.))
-            .child(
-                div()
+    fn render_mounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let specs = self.mounts.clone();
+        let running_count = specs.iter().filter(|m| mounts::is_running(&m.id)).count();
+        let empty = specs.is_empty();
+
+        let action = key("mounts-new", "＋ 新建挂载", KeyTone::Run, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_mount(None, cx)))
+            .into_any_element();
+
+        let mut body = div().flex().flex_col().gap(px(10.)).mt(px(14.));
+        if empty {
+            body = body.child(
+                panel()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .child(icon_tile("▣", true))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight(600.))
+                            .child("还没有挂载"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child("先创建一个云存储连接，再选择它下面的目录挂载到本地。"),
+                    )
+                    .child(
+                        div().flex().flex_row().gap(px(8.)).mt(px(4.)).child(
+                            key("empty-go-storages", "去创建云存储", KeyTone::Run, false).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.screen = Screen::Storages;
+                                    this.status = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    ),
+            );
+        } else {
+            for spec in &specs {
+                let running = mounts::is_running(&spec.id);
+                let target = mounts::target_of(&spec.id)
+                    .or_else(|| spec.target.clone())
+                    .unwrap_or_else(|| "未分配".to_string());
+                let conn = self.config.connection(&spec.storage_id);
+                let storage_name = conn
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "云存储已删除".into());
+                let protocol = conn.map(|c| c.protocol).unwrap_or(Protocol::S3);
+                let path_label = if spec.path.is_empty() {
+                    "根目录".to_string()
+                } else {
+                    format!("/{}", spec.path)
+                };
+                let kind = if cfg!(windows) {
+                    spec.prefs.drive_type.label()
+                } else {
+                    "目录"
+                };
+                let target_text = if running {
+                    format!("{target} · {kind}")
+                } else {
+                    "未挂载".to_string()
+                };
+
+                let toggle_id = spec.id.clone();
+                let edit_id = spec.id.clone();
+                let open_id = spec.id.clone();
+                let remove_id = spec.id.clone();
+                let confirming_remove = self.confirm_remove.as_deref() == Some(spec.id.as_str());
+
+                let mut actions = div().flex().flex_row().items_center().gap(px(6.));
+                if running {
+                    actions = actions
+                        .child(
+                            key(
+                                SharedString::from(format!("open-{}", spec.id)),
+                                "打开",
+                                KeyTone::Plastic,
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let t = mounts::target_of(&open_id).or_else(|| {
+                                    this.mounts
+                                        .iter()
+                                        .find(|m| m.id == open_id)
+                                        .and_then(|m| m.target.clone())
+                                });
+                                match t {
+                                    Some(t) if mounts::is_running(&open_id) => {
+                                        if let Err(e) = mounts::open_target(&t) {
+                                            this.set_status(false, e, cx);
+                                        }
+                                    }
+                                    _ => this.set_status(false, "该挂载当前未运行", cx),
+                                }
+                            })),
+                        )
+                        .child(
+                            key(
+                                SharedString::from(format!("toggle-{}", spec.id)),
+                                "卸载",
+                                KeyTone::DangerGhost,
+                                true,
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.toggle_mount(&toggle_id, cx);
+                            })),
+                        );
+                } else {
+                    actions = actions.child(
+                        key(
+                            SharedString::from(format!("toggle-{}", spec.id)),
+                            "挂载",
+                            KeyTone::Outline,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.toggle_mount(&toggle_id, cx);
+                        })),
+                    );
+                }
+                actions = actions
+                    .child(
+                        key(
+                            SharedString::from(format!("edit-{}", spec.id)),
+                            "编辑",
+                            KeyTone::Plastic,
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.open_edit_mount(&edit_id, cx);
+                        })),
+                    )
+                    .child(
+                        key(
+                            SharedString::from(format!("remove-{}", spec.id)),
+                            if confirming_remove { "确认移除" } else { "移除" },
+                            if confirming_remove { KeyTone::Stop } else { KeyTone::Ghost },
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if this.confirm_remove.as_deref() == Some(remove_id.as_str()) {
+                                this.confirm_remove = None;
+                                this.remove_mount(&remove_id, cx);
+                            } else {
+                                this.confirm_remove = Some(remove_id.clone());
+                                this.confirm_delete = None;
+                                cx.notify();
+                            }
+                        })),
+                    );
+
+                let card = div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
-                    .child(icon_tile(protocol_glyph(protocol), true))
+                    .gap(px(12.))
+                    .p(px(14.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(C_BORDER))
+                    .bg(rgb(C_RAISED))
+                    .child(icon_tile(protocol_glyph(protocol), running))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .child(legend("连接配置", C_MUTED))
+                            .gap(px(4.))
+                            .flex_1()
+                            .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(21.))
-                                    .font_weight(FontWeight(500.))
-                                    .child(title),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight(600.))
+                                            .child(spec.label.clone()),
+                                    )
+                                    .child(badge(protocol.badge(), C_FG, false))
+                                    .child(badge(
+                                        if running { "已挂载" } else { "未挂载" },
+                                        if running { C_ACCENT } else { C_MUTED },
+                                        true,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_MUTED))
+                                    .child(format!("{storage_name} · {path_label}"))
+                                    .child("→")
+                                    .child(mono(
+                                        target_text,
+                                        if running { C_PRIMARY } else { C_MUTED },
+                                    )),
                             ),
-                    ),
+                    )
+                    .child(actions);
+                body = body.child(card);
+            }
+            body = body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(C_MUTED))
+                    .pt(px(2.))
+                    .child("应用启动时会自动恢复上述挂载，退出时自动卸载。卸载后进程在后台退出，稍等片刻即可重新挂载。"),
             );
-        let proto_badge = match protocol {
-            Protocol::S3 => "S3 · 固定桶",
-            Protocol::Sftp => "SFTP",
-            Protocol::WebDav => "WEBDAV",
-        };
-        head = head.child(badge(proto_badge, C_PRIMARY, true));
-
-        let protocols = Protocol::ALL;
-        let mut proto_row = div().flex().flex_row().gap(px(8.));
-        for p in protocols {
-            let selected = p == protocol;
-            let btn = div()
-                .id(SharedString::from(format!("proto-{}", p.badge())))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .flex_1()
-                .h(px(36.))
-                .rounded(px(6.))
-                .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                .border_1()
-                .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                .text_size(px(12.))
-                .font_weight(FontWeight(600.))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_PLASTIC_DEEP)))
-                .child(format!("{} {}", protocol_glyph(p), p.label()))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.storage_protocol = p;
-                    cx.notify();
-                }));
-            proto_row = proto_row.child(btn);
         }
 
-        let mut fields = div().flex().flex_col().gap(px(10.)).mt(px(12.));
+        // 最近事件（只展示最近 5 条，避免干扰主流程）
+        if !self.logs.is_empty() {
+            let lines: Vec<AnyElement> = self
+                .logs
+                .iter()
+                .rev()
+                .take(5)
+                .map(|e| {
+                    let color = match e.level.as_str() {
+                        "ERROR" => C_DANGER,
+                        "WARN" => C_WARN,
+                        _ => C_FG,
+                    };
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(mono(e.time.clone(), C_MUTED))
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .text_size(px(11.))
+                                .font_family(mono_font())
+                                .text_color(rgb(C_PRIMARY))
+                                .child(e.source.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .text_color(rgb(color))
+                                .child(e.text.clone()),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            body = body.child(
+                panel()
+                    .mt(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .mb(px(8.))
+                            .child(legend("最近事件", C_MUTED))
+                            .child(badge(format!("{} 条", self.logs.len()), C_MUTED, false)),
+                    )
+                    .child(div().flex().flex_col().gap(px(6.)).children(lines)),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.render_header(
+                "挂载",
+                &format!("共 {} 个挂载 · {} 个运行中", specs.len(), running_count),
+                Some(action),
+            ))
+            .child(
+                div()
+                    .id("mounts-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    // ───────────── 渲染：云存储页 ─────────────
+
+    fn render_storages(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let connections = self.config.connections.clone();
+        let action = key("storages-new", "＋ 新建云存储", KeyTone::Run, false)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_storage(cx)))
+            .into_any_element();
+
+        let mut content = div().flex().flex_col().gap(px(12.)).mt(px(14.));
+        if connections.is_empty() {
+            content = content.child(
+                panel()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .py(px(40.))
+                    .child(icon_tile("☁", true))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight(600.))
+                            .child("还没有云存储"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child("添加 S3 兼容存储（固定桶）、SFTP 或 WebDAV 连接，密钥只存系统钥匙串。"),
+                    )
+                    .child(
+                        key("empty-new-storage", "＋ 新建云存储", KeyTone::Outline, false)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_new_storage(cx)
+                            })),
+                    ),
+            );
+        } else {
+            let mut cards: Vec<AnyElement> = Vec::new();
+            for conn in &connections {
+                let id_test = conn.id.clone();
+                let id_edit = conn.id.clone();
+                let id_mount = conn.id.clone();
+                let id_del = conn.id.clone();
+                let confirming_delete = self.confirm_delete.as_deref() == Some(conn.id.as_str());
+
+                let mut status_badge = badge("未测试", C_MUTED, false);
+                let mut test_line: Option<Div> = None;
+                if let Some(t) = self.storage_tests.get(&conn.id) {
+                    match t {
+                        StorageTest::Testing => {
+                            status_badge = badge("测试中", C_PRIMARY, true);
+                            test_line = Some(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_PRIMARY))
+                                    .child("正在测试连接…"),
+                            );
+                        }
+                        StorageTest::Ok(ms) => {
+                            status_badge = badge("可用", C_ACCENT, true);
+                            test_line = Some(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_ACCENT))
+                                    .child(format!("连接成功 · {ms} ms")),
+                            );
+                        }
+                        StorageTest::Failed(e) => {
+                            status_badge = badge("连接失败", C_DANGER, true);
+                            test_line = Some(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_DANGER))
+                                    .child(e.clone()),
+                            );
+                        }
+                    }
+                }
+
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(conn.name.clone()),
+                            )
+                            .child(badge(conn.protocol.badge(), C_PRIMARY, false)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child(conn.summary()),
+                    );
+                if let Some(line) = test_line {
+                    body = body.child(line);
+                }
+
+                let card = panel()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.))
+                            .child(icon_tile(protocol_glyph(conn.protocol), false))
+                            .child(body)
+                            .child(status_badge),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .mt(px(12.))
+                            .pt(px(10.))
+                            .border_t_1()
+                            .border_color(rgb(C_BORDER))
+                            .child(
+                                key(
+                                    SharedString::from(format!("st-test-{}", conn.id)),
+                                    "测试连接",
+                                    KeyTone::Plastic,
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.test_storage(&id_test, cx)
+                                })),
+                            )
+                            .child(
+                                key(
+                                    SharedString::from(format!("st-mount-{}", conn.id)),
+                                    "创建挂载",
+                                    KeyTone::Outline,
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.open_mount_from_storage(id_mount.clone(), cx)
+                                })),
+                            )
+                            .child(
+                                key(
+                                    SharedString::from(format!("st-edit-{}", conn.id)),
+                                    "编辑",
+                                    KeyTone::Plastic,
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.open_edit_storage(&id_edit, cx)
+                                })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                key(
+                                    SharedString::from(format!("st-del-{}", conn.id)),
+                                    if confirming_delete { "确认删除" } else { "删除" },
+                                    if confirming_delete { KeyTone::Stop } else { KeyTone::Ghost },
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if this.confirm_delete.as_deref() == Some(id_del.as_str()) {
+                                        this.confirm_delete = None;
+                                        this.delete_storage(&id_del, cx)
+                                    } else {
+                                        this.confirm_delete = Some(id_del.clone());
+                                        this.confirm_remove = None;
+                                        cx.notify();
+                                    }
+                                })),
+                            ),
+                    );
+                cards.push(card.into_any_element());
+            }
+            // 两列卡片布局
+            let mut rows: Vec<AnyElement> = Vec::new();
+            let mut iter = cards.into_iter();
+            while let Some(first) = iter.next() {
+                let mut row = div().flex().flex_row().gap(px(12.)).items_start();
+                row = row.child(div().flex_1().min_w(px(0.)).child(first));
+                if let Some(second) = iter.next() {
+                    row = row.child(div().flex_1().min_w(px(0.)).child(second));
+                } else {
+                    row = row.child(div().flex_1());
+                }
+                rows.push(row.into_any_element());
+            }
+            content = content.child(div().flex().flex_col().gap(px(12.)).children(rows));
+            content = content.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(C_MUTED))
+                    .child("云存储只保存连接方式，不绑定挂载点；在“挂载”里随时选择它下面的任意目录。"),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.render_header(
+                "云存储",
+                "管理 S3 / SFTP / WebDAV 连接，密钥保存在系统钥匙串",
+                Some(action),
+            ))
+            .child(
+                div()
+                    .id("storages-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    // ───────────── 渲染：云存储表单页 ─────────────
+
+    fn render_storage_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let creating = self.form.id.is_none();
+        let protocol = self.form.protocol;
+        let name = self.form.name.read(cx).value().trim().to_string();
+        let title = if creating {
+            "新建云存储".to_string()
+        } else if name.is_empty() {
+            "编辑云存储".to_string()
+        } else {
+            format!("编辑云存储 · {name}")
+        };
+
+        let back = key("form-back", "← 返回云存储", KeyTone::Plastic, true)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.screen = Screen::Storages;
+                this.status = None;
+                cx.notify();
+            }));
+
+        let mut proto_row = div().flex().flex_row().gap(px(8.));
+        for p in Protocol::ALL {
+            let selected = p == protocol;
+            let label = match p {
+                Protocol::S3 => format!("{} S3 兼容", protocol_glyph(p)),
+                Protocol::Sftp => format!("{} SFTP", protocol_glyph(p)),
+                Protocol::WebDav => format!("{} WebDAV", protocol_glyph(p)),
+            };
+            proto_row = proto_row.child(
+                seg(
+                    SharedString::from(format!("form-proto-{}", p.badge())),
+                    label,
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.form.protocol = p;
+                    this.form_status = None;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut fields = div().flex().flex_col().gap(px(12.)).mt(px(14.));
         match protocol {
             Protocol::S3 => {
                 fields = fields
@@ -1343,97 +2007,39 @@ impl AppView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .child(legend("路径风格寻址", C_MUTED))
-                            .child({
-                                let selected = self.form.s3_path_style;
-                                let on = div()
-                                    .id("s3-path-on")
+                            .child(
+                                div()
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(30.))
-                                    .px(px(14.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                                    .border_1()
-                                    .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                                    .cursor_pointer()
-                                    .child("开启")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.form.s3_path_style = true;
-                                        cx.notify();
-                                    }));
-                                let off = div()
-                                    .id("s3-path-off")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(30.))
-                                    .px(px(14.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(if selected { C_PLASTIC } else { C_PLASTIC_DEEP }))
-                                    .border_1()
-                                    .border_color(rgb(if !selected { C_PRIMARY } else { C_BORDER }))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(if !selected { C_PRIMARY } else { C_FG }))
-                                    .cursor_pointer()
-                                    .child("关闭")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.form.s3_path_style = false;
-                                        cx.notify();
-                                    }));
-                                div().flex().flex_row().gap(px(6.)).child(on).child(off)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(badge("系统钥匙串", C_ACCENT, true))
-                            .child(badge("HTTPS", C_FG, false))
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .w(px(180.))
+                                    .child(
+                                        seg("s3-path-on", "开启", self.form.s3_path_style)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.form.s3_path_style = true;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        seg("s3-path-off", "关闭", !self.form.s3_path_style)
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.form.s3_path_style = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(C_MUTED))
-                                    .child("密钥只保存到系统钥匙串，配置文件中不出现。"),
+                                    .child("MinIO / Ceph 通常需要开启"),
                             ),
                     );
             }
             Protocol::Sftp => {
                 let is_key = self.form.sftp_auth == SftpAuth::KeyFile;
-                let mut auth_row = div().flex().flex_row().items_center().gap(px(8.));
-                for (auth, label, id) in [
-                    (SftpAuth::Password, "密码", "sftp-auth-pw"),
-                    (SftpAuth::KeyFile, "私钥文件", "sftp-auth-key"),
-                ] {
-                    let selected = self.form.sftp_auth == auth;
-                    auth_row = auth_row.child(
-                        div()
-                            .id(id)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(30.))
-                            .px(px(14.))
-                            .rounded(px(5.))
-                            .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                            .border_1()
-                            .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                            .text_size(px(12.))
-                            .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                            .cursor_pointer()
-                            .child(label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.form.sftp_auth = auth;
-                                cx.notify();
-                            })),
-                    );
-                }
                 fields = fields
                     .child(
                         div()
@@ -1441,7 +2047,7 @@ impl AppView {
                             .flex_row()
                             .gap(px(12.))
                             .child(labeled("连接名称", &self.form.name))
-                            .child(labeled("主机", &self.form.sftp_host)),
+                            .child(labeled("主机 Host", &self.form.sftp_host)),
                     )
                     .child(
                         div()
@@ -1456,9 +2062,31 @@ impl AppView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(10.))
                             .child(legend("认证方式", C_MUTED))
-                            .child(auth_row),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .w(px(220.))
+                                    .child(
+                                        seg("sftp-auth-pw", "密码", !is_key).on_click(cx.listener(
+                                            |this, _: &ClickEvent, _, cx| {
+                                                this.form.sftp_auth = SftpAuth::Password;
+                                                cx.notify();
+                                            },
+                                        )),
+                                    )
+                                    .child(
+                                        seg("sftp-auth-key", "私钥文件", is_key).on_click(
+                                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                this.form.sftp_auth = SftpAuth::KeyFile;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
                     );
                 if is_key {
                     fields = fields
@@ -1498,1083 +2126,439 @@ impl AppView {
             }
         }
 
-        let mut actions = div().flex().flex_row().items_center().justify_end().gap(px(8.));
-        if creating {
-            actions = actions.child(
-                key("storage-cancel", "取消", KeyTone::Plastic, false)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.goto(Screen::Storages, cx))),
+        let hint = match protocol {
+            Protocol::S3 => "固定桶表示该连接只访问一个桶；挂载时可在桶内浏览并选择目录。",
+            Protocol::Sftp => "密码、私钥口令只保存到系统钥匙串，配置文件中不出现。",
+            Protocol::WebDav => "使用 HTTPS 地址与账号密码，密钥同样只保存到系统钥匙串。",
+        };
+        fields = fields.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(C_BORDER))
+                .bg(rgb(C_PLASTIC))
+                .child(badge("系统钥匙串", C_ACCENT, true))
+                .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(hint)),
+        );
+
+        let mut footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(16.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgb(C_BORDER));
+        if let Some(id) = self.form.id.clone() {
+            let confirming_delete = self.confirm_delete.as_deref() == Some(id.as_str());
+            footer = footer.child(
+                key(
+                    "form-delete",
+                    if confirming_delete { "确认删除云存储" } else { "删除云存储" },
+                    KeyTone::Stop,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.confirm_delete.as_deref() == Some(id.as_str()) {
+                        this.confirm_delete = None;
+                        this.delete_storage(&id, cx)
+                    } else {
+                        this.confirm_delete = Some(id.clone());
+                        cx.notify();
+                    }
+                })),
             );
         }
-        let test_label = if self.storage_busy { "测试中…" } else { "测试连接" };
-        actions = actions
+        footer = footer
+            .child(div().flex_1())
             .child(
-                key("storage-test", test_label, KeyTone::Plastic, false).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.test_current_storage(cx)),
-                ),
+                key("form-cancel", "取消", KeyTone::Plastic, false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.screen = Screen::Storages;
+                        this.status = None;
+                        cx.notify();
+                    },
+                )),
             )
             .child(
                 key(
-                    "storage-save",
-                    if creating { "保存云存储" } else { "保存" },
+                    "form-test",
+                    if self.form_testing { "测试中…" } else { "测试连接" },
+                    KeyTone::Plastic,
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_form_storage(cx))),
+            )
+            .child(
+                key(
+                    "form-save",
+                    if creating { "保存云存储" } else { "保存修改" },
                     KeyTone::Run,
                     false,
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.save_storage(creating, cx)
-                })),
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_storage(cx))),
             );
 
-        panel()
-            .flex_1()
-            .child(head)
-            .child(legend("协议类型 · 后续可扩展", C_MUTED))
-            .child(proto_row)
-            .child(fields)
-            .child(
+        let mut card = panel().p(px(20.)).child(legend("协议类型", C_MUTED)).child(
+            div().mt(px(6.)).child(proto_row),
+        );
+        card = card.child(fields);
+        if let Some((msg, ok)) = self.form_status.clone() {
+            let (fg, bg, border) = if ok {
+                (C_ACCENT, C_ACCENT_WASH, 0x9fd3c0)
+            } else {
+                (C_DANGER, C_DANGER_WASH, 0xe0a9a3)
+            };
+            card = card.child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .mt_auto()
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(rgb(C_BORDER))
-                    .child(legend("密钥不会写入配置文件", C_MUTED))
-                    .child(actions),
-            )
-    }
-
-    // ───────────── 渲染：云存储页 ─────────────
-
-    fn render_storages(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.editing_storage_id.is_none() {
-            if let Some(first) = self.config.connections.first().cloned() {
-                self.load_storage_into_form(&first.id, cx);
-            }
-        }
-        let connections = self.config.connections.clone();
-        let selected = self.selected_storage.clone();
-
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for conn in &connections {
-            let is_selected = selected.as_deref() == Some(conn.id.as_str());
-            let id_click = conn.id.clone();
-            let id_icon = conn.protocol;
-            let row = div()
-                .id(SharedString::from(format!("storage-{}", conn.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(if is_selected { C_PRIMARY } else { C_BORDER }))
-                .bg(rgb(if is_selected { C_PLASTIC } else { C_RAISED }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_PLASTIC)))
-                .child(icon_tile(protocol_glyph(id_icon), is_selected))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight(500.))
-                                        .child(conn.name.clone()),
-                                )
-                                .child(badge(conn.protocol.badge(), C_FG, false)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(C_MUTED))
-                                .child(conn.summary()),
-                        ),
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.load_storage_into_form(&id_click, cx);
-                    this.status = None;
-                    cx.notify();
-                }));
-            rows.push(row.into_any_element());
-        }
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .p(px(24.))
-                    .text_color(rgb(C_MUTED))
-                    .text_size(px(13.))
-                    .child("还没有云存储")
-                    .child("点击“新建云存储”添加 S3 / SFTP / WebDAV 连接")
-                    .into_any_element(),
-            );
-        }
-
-        let left = panel()
-            .w(px(332.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .mb(px(8.))
-                    .child(legend(format!("已保存 · {}", connections.len()), C_MUTED))
-                    .child(
-                        key("storages-new-top", "＋ 新建", KeyTone::Plastic, true).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.goto(Screen::StorageNew, cx)
-                            }),
-                        ),
-                    ),
-            )
-            .child(
-                key("storages-new", "＋ 新建云存储", KeyTone::Run, false)
-                    .w_full()
-                    .mb(px(10.))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.goto(Screen::StorageNew, cx)
-                    })),
-            )
-            .child(div().flex().flex_col().gap(px(8.)).children(rows))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(6.))
                     .mt(px(12.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .bg(rgb(bg))
                     .text_size(px(12.))
-                    .text_color(rgb(C_MUTED))
-                    .child("ⓘ 云存储只保存连接方式，不绑定挂载点。挂载时再选择它下面的目录。"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .mt_auto()
-                    .pt(px(12.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(8.))
-                            .child(
-                                key("storages-test", "测试连接", KeyTone::Plastic, false)
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.test_current_storage(cx)
-                                    })),
-                            )
-                            .child(
-                                key("storages-use", "用此云存储创建挂载", KeyTone::Outline, false)
-                                    .flex_1()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let id = this.selected_storage.clone();
-                                        if id.is_some() {
-                                            this.start_mount(id, cx);
-                                        } else {
-                                            this.set_status(false, "请先选择一个云存储", cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        key("storages-delete", "删除所选云存储", KeyTone::Stop, false)
-                            .w_full()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.delete_selected_storage(cx)
-                            })),
-                    ),
+                    .text_color(rgb(fg))
+                    .child(msg),
             );
+        }
+        card = card.child(footer);
 
-        let right = self.render_storage_form(false, cx);
         div()
             .flex()
-            .flex_row()
-            .gap(px(12.))
+            .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(left)
-            .child(right)
-            .into_any_element()
-    }
-
-    fn render_storage_new(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let protocol = self.storage_protocol;
-        let protocols = Protocol::ALL;
-        let mut cards = div().flex().flex_col().gap(px(8.));
-        for p in protocols {
-            let selected = p == protocol;
-            let desc = match p {
-                Protocol::S3 => "固定桶 · MinIO / Ceph / AWS S3 等",
-                Protocol::Sftp => "SSH 文件协议 · 密码或私钥",
-                Protocol::WebDav => "HTTP/HTTPS 地址 · 账号密码",
-            };
-            let card = div()
-                .id(SharedString::from(format!("proto-card-{}", p.badge())))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .py(px(9.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                .bg(rgb(if selected { C_PLASTIC } else { C_RAISED }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_PLASTIC)))
-                .child(icon_tile(protocol_glyph(p), selected))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight(500.))
-                                .child(p.label()),
-                        )
-                        .child(div().text_size(px(11.)).text_color(rgb(C_MUTED)).child(desc)),
-                )
-                .child(if selected { "✓" } else { "" })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.storage_protocol = p;
-                    cx.notify();
-                }));
-            cards = cards.child(card);
-        }
-
-        let left = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .w(px(332.))
             .child(
-                panel().child(legend("协议类型 · 后续可扩展", C_MUTED)).child(
-                    div().mt(px(8.)).child(cards),
-                ),
-            )
-            .child(
-                panel()
-                    .flex_1()
-                    .child(legend("凭据与安全", C_MUTED))
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(back)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .mt(px(8.))
-                            .text_size(px(12.))
-                            .text_color(rgb(C_MUTED))
-                            .child("✓ Access Key、Secret Key、密码与私钥口令只保存到系统钥匙串。")
-                            .child("✓ 配置文件只记录名称、地址、桶名等非敏感信息。")
-                            .child("✓ 保存后可随时在列表中测试连接或修改参数。"),
-                    )
-                    .child(
-                        div()
-                            .mt_auto()
-                            .p(px(10.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(rgb(C_BORDER))
-                            .bg(rgb(C_PLASTIC))
-                            .child(legend("下一步", C_MUTED))
+                            .gap(px(1.))
                             .child(
                                 div()
-                                    .mt(px(4.))
-                                    .text_size(px(12.))
-                                    .text_color(rgb(C_MUTED))
-                                    .child("保存后到“挂载”页创建挂载，选择这个云存储下的目录。"),
-                            ),
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(title),
+                            )
+                            .child(legend("云存储连接", C_MUTED)),
                     ),
-            );
-
-        let right = self.render_storage_form(true, cx);
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(12.))
-            .flex_1()
-            .min_h(px(0.))
-            .child(left)
-            .child(right)
+            )
+            .child(
+                div()
+                    .id("form-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(div().flex().flex_col().mt(px(14.)).w(px(760.)).child(card)),
+            )
             .into_any_element()
     }
 
-    // ───────────── 渲染：挂载页 ─────────────
+    // ───────────── 渲染：挂载向导 ─────────────
 
-    fn render_mounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let specs = self.mounts.clone();
-        let running_count = specs.iter().filter(|m| mounts::is_running(&m.id)).count();
-        let selected = self
-            .selected_mount
-            .clone()
-            .or_else(|| specs.first().map(|m| m.id.clone()));
+    fn render_wizard(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.wizard.edit_id.is_some();
+        let step = self.wizard.step.min(2);
+        let title = if editing { "编辑挂载" } else { "新建挂载" };
 
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for spec in &specs {
-            let running = mounts::is_running(&spec.id);
-            let target = mounts::target_of(&spec.id)
-                .or_else(|| spec.target.clone())
-                .unwrap_or_else(|| "未挂载".to_string());
-            let is_selected = selected.as_deref() == Some(spec.id.as_str());
-            let conn = self.config.connection(&spec.storage_id);
-            let storage_name = conn.map(|c| c.name.clone()).unwrap_or_else(|| "云存储已删除".into());
-            let protocol = conn.map(|c| c.protocol).unwrap_or(Protocol::S3);
-            let glyph = protocol_glyph(protocol);
-            let proto_badge = protocol.badge();
-
-            let path_label = if spec.path.is_empty() {
-                "根目录".to_string()
-            } else {
-                format!("/{}", spec.path)
-            };
-            let source = format!("来源 {storage_name} › {path_label}");
-            let target_text = if running {
-                let kind = if cfg!(windows) {
-                    spec.prefs.drive_type.label()
-                } else {
-                    "目录"
-                };
-                format!("{target} · {kind}")
-            } else {
-                "未挂载".to_string()
-            };
-
-            let select_id = spec.id.clone();
-            let toggle_id = spec.id.clone();
-            let edit_id = spec.id.clone();
-            let toggle_label = if running { "■ 卸载" } else { "▶ 挂载" };
-            let toggle_tone = if running { KeyTone::Stop } else { KeyTone::Plastic };
-
-            let row = div()
-                .id(SharedString::from(format!("mount-{}", spec.id)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(if is_selected { C_PRIMARY } else { C_BORDER }))
-                .bg(rgb(if is_selected { C_PLASTIC } else { C_RAISED }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_PLASTIC)))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.selected_mount = Some(select_id.clone());
-                    cx.notify();
-                }))
-                .child(icon_tile(glyph, running))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight(500.))
-                                        .child(spec.label.clone()),
-                                )
-                                .child(badge(proto_badge, C_FG, false))
-                                .child(badge(
-                                    if running { "已挂载" } else { "未挂载" },
-                                    if running { C_ACCENT } else { C_MUTED },
-                                    true,
-                                )),
-                        )
-                        .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(source))
-                        .child(
-                            mono(target_text, if running { C_PRIMARY } else { C_MUTED }),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            key(
-                                SharedString::from(format!("toggle-{}", spec.id)),
-                                toggle_label,
-                                toggle_tone,
-                                true,
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_mount_running(&toggle_id, cx);
-                            })),
-                        )
-                        .child(
-                            key(
-                                SharedString::from(format!("edit-{}", spec.id)),
-                                "编辑",
-                                KeyTone::Plastic,
-                                true,
-                            )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.edit_mount(&edit_id, cx);
-                            })),
-                        ),
-                );
-            rows.push(row.into_any_element());
-        }
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.))
-                    .flex_1()
-                    .p(px(24.))
-                    .text_color(rgb(C_MUTED))
-                    .text_size(px(13.))
-                    .child("还没有挂载")
-                    .child("先创建云存储，再选择其下的目录挂载")
-                    .into_any_element(),
-            );
-        }
-
-        let left = panel()
-            .flex_1()
-            .child(
+        // 步骤指示
+        let steps = [("1", "选择云存储"), ("2", "选择目录"), ("3", "挂载选项")];
+        let mut stepper = div().flex().flex_row().items_center().gap(px(8.));
+        for (i, (num, label)) in steps.iter().enumerate() {
+            let active = i == step;
+            let done = i < step;
+            stepper = stepper.child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_end()
-                    .justify_between()
-                    .mb(px(12.))
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .px(px(11.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        C_PRIMARY
+                    } else if done {
+                        C_ACCENT
+                    } else {
+                        C_BORDER
+                    }))
+                    .bg(rgb(if active {
+                        C_PRIMARY_WASH
+                    } else if done {
+                        C_ACCENT_WASH
+                    } else {
+                        C_RAISED
+                    }))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(rgb(if active {
+                        C_PRIMARY
+                    } else if done {
+                        C_ACCENT
+                    } else {
+                        C_MUTED
+                    }))
+                    .child(if done {
+                        format!("✓ {label}")
+                    } else {
+                        format!("{num}  {label}")
+                    }),
+            );
+            if i < 2 {
+                stepper = stepper.child(div().text_size(px(12.)).text_color(rgb(C_ALUMINUM_DEEP)).child("›"));
+            }
+        }
+
+        let cancel = key("wizard-cancel", "取消", KeyTone::Plastic, true).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                this.wizard.busy = false;
+                this.screen = Screen::Mounts;
+                this.status = None;
+                cx.notify();
+            },
+        ));
+
+        let content: AnyElement = match step {
+            0 => self.render_wizard_storage(cx),
+            1 => self.render_wizard_dir(cx),
+            _ => self.render_wizard_options(cx),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.render_header(
+                title,
+                "选择云存储 → 选择目录 → 设置挂载点",
+                Some(cancel.into_any_element()),
+            ))
+            .child(div().mt(px(12.)).child(stepper))
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_wizard_storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let connections = self.config.connections.clone();
+        let selected = self.wizard.storage_id.clone();
+        let mut list = div().flex().flex_col().gap(px(8.)).mt(px(14.));
+        if connections.is_empty() {
+            list = list.child(
+                panel()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .py(px(36.))
+                    .child(icon_tile("☁", true))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight(600.))
+                            .child("还没有云存储"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child("先创建一个 S3 / SFTP / WebDAV 连接，再回来挂载目录。"),
+                    )
+                    .child(
+                        key("wiz-go-storage", "＋ 去新建云存储", KeyTone::Run, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.open_new_storage(cx)
+                            }),
+                        ),
+                    ),
+            );
+        } else {
+            for conn in &connections {
+                let is_selected = selected.as_deref() == Some(conn.id.as_str());
+                let id = conn.id.clone();
+                let row = div()
+                    .id(SharedString::from(format!("wiz-st-{}", conn.id)))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(if is_selected { C_PRIMARY } else { C_BORDER }))
+                    .bg(rgb(if is_selected { C_PRIMARY_WASH } else { C_RAISED }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(C_PLASTIC)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.wizard.storage_id = Some(id.clone());
+                        this.wizard.sub.clear();
+                        cx.notify();
+                    }))
+                    .child(icon_tile(protocol_glyph(conn.protocol), is_selected))
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(icon_tile("▣", true))
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w(px(0.))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(legend("挂载点", C_MUTED))
-                                            .child(badge(
-                                                format!("{running_count} 在线"),
-                                                C_ACCENT,
-                                                true,
-                                            )),
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight(600.))
+                                            .child(conn.name.clone()),
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(23.))
-                                            .font_weight(FontWeight(500.))
-                                            .child(format!(
-                                                "已挂载 {running_count} / {}",
-                                                specs.len()
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        key("mounts-new", "＋ 创建挂载", KeyTone::Run, false).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.start_mount(None, cx)
-                            }),
-                        ),
-                    ),
-            )
-            .child(div().flex().flex_col().gap(px(8.)).flex_1().children(rows))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.))
-                    .pt(px(10.))
-                    .child(badge(format!("本地盘 {}", specs.len()), C_MUTED, false))
-                    .child(badge("自动恢复挂载 开", C_MUTED, false)),
-            );
-
-        // 右侧：所选挂载详情 + 最近事件
-        let selected_spec = selected
-            .as_deref()
-            .and_then(|id| self.mounts.iter().find(|m| m.id == id))
-            .cloned();
-
-        let detail_body: AnyElement = if let Some(spec) = selected_spec {
-            let running = mounts::is_running(&spec.id);
-            let conn = self.config.connection(&spec.storage_id);
-            let storage_name = conn.map(|c| c.name.clone()).unwrap_or_else(|| "已删除".into());
-            let protocol = conn.map(|c| c.protocol).unwrap_or(Protocol::S3);
-            let target = mounts::target_of(&spec.id)
-                .or_else(|| spec.target.clone())
-                .unwrap_or_else(|| "未挂载".into());
-            let open_id = spec.id.clone();
-            let edit_id = spec.id.clone();
-            let del_id = spec.id.clone();
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(legend("所选挂载", C_MUTED))
-                        .child(badge(
-                            if running { "已挂载" } else { "未挂载" },
-                            if running { C_ACCENT } else { C_MUTED },
-                            true,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(icon_tile(protocol_glyph(protocol), running))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight(500.))
-                                .child(spec.label.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.))
-                        .text_size(px(12.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(div().w(px(56.)).text_color(rgb(C_MUTED)).child("云存储"))
-                                .child(storage_name),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(div().w(px(56.)).text_color(rgb(C_MUTED)).child("目录"))
-                                .child(mono(
-                                    if spec.path.is_empty() { "/".to_string() } else { format!("/{}", spec.path) },
-                                    C_FG,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(div().w(px(56.)).text_color(rgb(C_MUTED)).child("挂载到"))
-                                .child(mono(target.clone(), C_FG)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .gap(px(8.))
-                                .child(div().w(px(56.)).text_color(rgb(C_MUTED)).child("选项"))
-                                .child(format!(
-                                    "{} · 只读 {}",
-                                    spec.prefs.cache_mode.label(),
-                                    if spec.prefs.read_only { "开" } else { "关" }
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
-                        .mt(px(4.))
-                        .child(
-                            key("detail-edit", "修改挂载", KeyTone::Plastic, false)
-                                .flex_1()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.edit_mount(&edit_id, cx)
-                                })),
-                        )
-                        .child(
-                            key("detail-open", "打开", KeyTone::Plastic, false)
-                                .flex_1()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    let t = mounts::target_of(&open_id)
-                                        .or_else(|| this.mounts.iter().find(|m| m.id == open_id).and_then(|m| m.target.clone()));
-                                    match t {
-                                        Some(t) if mounts::is_running(&open_id) => {
-                                            if let Err(e) = mounts::open_target(&t) {
-                                                this.set_status(false, e, cx);
-                                            }
-                                        }
-                                        _ => this.set_status(false, "该挂载尚未运行", cx),
-                                    }
-                                })),
-                        ),
-                )
-                .child(
-                    key("detail-remove", "移除挂载配置", KeyTone::Plastic, true)
-                        .w_full()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.remove_mount(&del_id, cx)
-                        })),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .text_size(px(12.))
-                .text_color(rgb(C_MUTED))
-                .child(legend("所选挂载", C_MUTED))
-                .child("选择左侧的挂载查看详情。")
-                .into_any_element()
-        };
-
-        let detail = panel().child(detail_body);
-
-        let log_rows: Vec<AnyElement> = self
-            .logs
-            .iter()
-            .rev()
-            .take(8)
-            .map(|e| {
-                let color = match e.level.as_str() {
-                    "ERROR" => C_DANGER,
-                    "WARN" => 0xa86a00,
-                    _ => C_FG,
-                };
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(6.))
-                    .child(mono(e.time.clone(), C_MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(legend(e.source.clone(), C_PRIMARY))
+                                    .child(badge(conn.protocol.badge(), C_FG, false)),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(color))
-                                    .child(e.text.clone()),
+                                    .text_color(rgb(C_MUTED))
+                                    .child(conn.summary()),
                             ),
                     )
-                    .into_any_element()
-            })
-            .collect();
-
-        let events = panel()
-            .flex_1()
-            .mt(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .mb(px(8.))
-                    .child(legend("最近事件", C_MUTED))
-                    .child(badge(format!("{} 条", self.logs.len()), C_MUTED, false)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .children(if log_rows.is_empty() {
-                        vec![div()
-                            .text_size(px(12.))
-                            .text_color(rgb(C_MUTED))
-                            .child("暂无事件")
-                            .into_any_element()]
-                    } else {
-                        log_rows
-                    }),
-            );
-
-        div()
-            .flex()
-            .flex_row()
-            .gap(px(12.))
-            .flex_1()
-            .min_h(px(0.))
-            .child(left)
-            .child(div().flex().flex_col().w(px(328.)).child(detail).child(events))
-            .into_any_element()
-    }
-
-    // ───────────── 渲染：创建挂载页 ─────────────
-
-    fn render_mount_new(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let connections = self.config.connections.clone();
-        let selected_storage = self.mount_storage.clone();
-
-        let mut storage_rows: Vec<AnyElement> = Vec::new();
-        for conn in &connections {
-            let is_selected = selected_storage.as_deref() == Some(conn.id.as_str());
-            let id = conn.id.clone();
-            let row = div()
-                .id(SharedString::from(format!("m-storage-{}", conn.id)))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(rgb(if is_selected { C_PRIMARY } else { C_ALUMINUM_DEEP }))
+                            .child(if is_selected {
+                                "●".to_string()
+                            } else {
+                                "○".to_string()
+                            }),
+                    );
+                list = list.child(row);
+            }
+        }
+        list = list.child(
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(rgb(if is_selected { C_PRIMARY } else { C_BORDER }))
-                .bg(rgb(if is_selected { C_PLASTIC } else { C_RAISED }))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_PLASTIC)))
-                .child(icon_tile(protocol_glyph(conn.protocol), is_selected))
+                .mt(px(8.))
+                .child(div().flex_1())
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight(500.))
-                                .child(conn.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(C_MUTED))
-                                .child(conn.summary()),
-                        ),
-                )
-                .child(badge(conn.protocol.badge(), C_PRIMARY, false))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mount_storage = Some(id.clone());
-                    this.mount_sub.clear();
-                    this.load_dirs(cx);
-                }));
-            storage_rows.push(row.into_any_element());
-        }
-        if storage_rows.is_empty() {
-            storage_rows.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .text_size(px(12.))
-                    .text_color(rgb(C_MUTED))
-                    .child("还没有云存储，先创建一个连接。")
-                    .child(
-                        key("mount-new-go-storage", "去新建云存储", KeyTone::Run, false)
-                            .w_full()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.goto(Screen::StorageNew, cx)
-                            })),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let left_top = panel()
-            .child(legend("① 选择云存储", C_MUTED))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .mt(px(8.))
-                    .children(storage_rows),
-            );
-
-        // 挂载点与选项
-        let mut options = panel().child(legend("② 挂载点与选项", C_MUTED)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(9.))
-                .mt(px(8.)),
-        );
-
-        #[cfg(windows)]
-        {
-            let mut loc = div().flex().flex_col().gap(px(5.)).child(legend("挂载位置", C_MUTED));
-            let mut loc_row = div().flex().flex_row().gap(px(6.));
-            for (dt, label, id) in [
-                (DriveType::Local, "本地盘", "drive-local"),
-                (DriveType::Network, "网络驱动器", "drive-network"),
-            ] {
-                let selected = self.mount_drive_type == dt;
-                loc_row = loc_row.child(
-                    div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_1()
-                        .h(px(32.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                        .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight(600.))
-                        .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                        .cursor_pointer()
-                        .child(label)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.mount_drive_type = dt;
+                    key("wiz-step0-cancel", "取消", KeyTone::Plastic, false).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.screen = Screen::Mounts;
+                            this.status = None;
                             cx.notify();
-                        })),
-                );
-            }
-            loc = loc.child(loc_row);
-            options = options.child(loc);
-
-            let planned = self
-                .mount_win_drive
-                .clone()
-                .or_else(|| mounts::pick_drive(None))
-                .unwrap_or_else(|| "无可用盘符".into());
-            options = options.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(legend("盘符（点击切换）", C_MUTED))
-                    .child(
-                        div()
-                            .id("drive-cycle")
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(C_BORDER))
-                            .bg(rgb(C_PLASTIC_DEEP))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(C_PLASTIC)))
-                            .child(mono(planned, C_FG))
-                            .child(legend("自动分配", C_MUTED))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let list = mounts::available_drives();
-                                if list.is_empty() {
-                                    return;
-                                }
-                                let cur = this
-                                    .mount_win_drive
-                                    .clone()
-                                    .or_else(|| mounts::pick_drive(None));
-                                let idx = cur
-                                    .as_ref()
-                                    .and_then(|c| list.iter().position(|d| d == c))
-                                    .unwrap_or(0);
-                                this.mount_win_drive = list.get((idx + 1) % list.len()).cloned();
-                                cx.notify();
-                            })),
+                        },
+                    )),
+                )
+                .child(
+                    key("wiz-step0-next", "下一步：选择目录 →", KeyTone::Run, false).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if this.wizard.storage_id.is_none() {
+                                this.set_status(false, "请先选择一个云存储", cx);
+                                return;
+                            }
+                            this.wizard.step = 1;
+                            this.wizard.sub.clear();
+                            this.load_dirs(cx);
+                        }),
                     ),
-            );
-        }
-
-        #[cfg(not(windows))]
-        {
-            options = options.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(legend("挂载路径（留空自动创建）", C_MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .h(px(34.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(C_BORDER))
-                            .bg(rgb(C_PLASTIC_DEEP))
-                            .child(self.mount_mac_path.clone()),
-                    ),
-            );
-        }
-
-        let mut cache_row = div().flex().flex_row().gap(px(6.));
-        for mode in CacheMode::ALL {
-            let selected = self.mount_cache == mode;
-            cache_row = cache_row.child(
-                div()
-                    .id(SharedString::from(format!("cache-{}", mode.label())))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_1()
-                    .h(px(32.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                    .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                    .cursor_pointer()
-                    .child(mode.label())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mount_cache = mode;
-                        cx.notify();
-                    })),
-            );
-        }
-        options = options.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(legend("缓存模式", C_MUTED))
-                .child(cache_row),
+                ),
         );
-
-        let mut ro_row = div().flex().flex_row().gap(px(6.));
-        for (val, label, id) in [(false, "关闭", "ro-off"), (true, "开启", "ro-on")] {
-            let selected = self.mount_read_only == val;
-            ro_row = ro_row.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_1()
-                    .h(px(32.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
-                    .bg(rgb(if selected { C_PLASTIC_DEEP } else { C_PLASTIC }))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgb(if selected { C_PRIMARY } else { C_FG }))
-                    .cursor_pointer()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.mount_read_only = val;
-                        cx.notify();
-                    })),
-            );
-        }
-        options = options.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .child(legend("只读挂载", C_MUTED))
-                .child(ro_row),
-        );
-
-        let left = div()
+        div()
+            .id("wiz-scroll-0")
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .w(px(340.))
-            .child(left_top)
-            .child(options.flex_1());
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    }
 
-        // 右侧目录浏览
-        let conn = selected_storage
+    fn render_wizard_dir(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let conn = self
+            .wizard
+            .storage_id
             .as_ref()
             .and_then(|id| self.config.connection(id))
             .cloned();
-        let current_root = self.mount_sub.clone();
-        let storage_label = conn
-            .as_ref()
-            .map(|c| match &c.config {
-                ProtocolConfig::S3(s3) => format!("{} › {}", c.name, s3.bucket),
-                _ => c.name.clone(),
-            })
-            .unwrap_or_else(|| "请选择云存储".into());
-
-        let crumb = if current_root.is_empty() {
-            format!("固定桶 / 根目录")
+        let Some(conn) = conn else {
+            self.wizard.step = 0;
+            return self.render_wizard_storage(cx);
+        };
+        let root_label = match &conn.config {
+            ProtocolConfig::S3(c) => format!("{} › {}", conn.name, c.bucket),
+            _ => conn.name.clone(),
+        };
+        let path_text = if self.wizard.sub.is_empty() {
+            "/（根目录）".to_string()
         } else {
-            format!("/{}", current_root)
+            format!("/{}", self.wizard.sub)
         };
 
-        let mut dir_children: Vec<AnyElement> = Vec::new();
-        if self.mount_dirs_loading {
-            dir_children.push(
+        let up_disabled = self.wizard.sub.is_empty();
+        let up = if up_disabled {
+            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true)
+        } else {
+            key("wiz-up", "↑ 上一层", KeyTone::Plastic, true).on_click(cx.listener(
+                |this, _: &ClickEvent, _, cx| {
+                    let mut parts: Vec<String> = this
+                        .wizard
+                        .sub
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .collect();
+                    parts.pop();
+                    this.wizard.sub = parts.join("/");
+                    this.load_dirs(cx);
+                },
+            ))
+        };
+
+        let mut list_children: Vec<AnyElement> = Vec::new();
+        if self.wizard.dirs_loading {
+            list_children.push(
                 div()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .flex_1()
+                    .py(px(36.))
                     .text_size(px(13.))
                     .text_color(rgb(C_MUTED))
                     .child("正在读取目录…")
                     .into_any_element(),
             );
-        } else if let Some(err) = &self.mount_dirs_error {
-            dir_children.push(
+        } else if let Some(err) = &self.wizard.dirs_error {
+            list_children.push(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .p(px(14.))
+                    .p(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(C_DANGER))
+                    .border_color(rgb(0xe0a9a3))
                     .bg(rgb(C_DANGER_WASH))
                     .text_size(px(12.))
                     .text_color(rgb(C_DANGER))
@@ -2582,38 +2566,43 @@ impl AppView {
                     .child(err.clone())
                     .into_any_element(),
             );
-        } else if self.mount_dirs.is_empty() {
-            dir_children.push(
+        } else if self.wizard.dirs.is_empty() {
+            list_children.push(
                 div()
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .flex_1()
                     .gap(px(4.))
+                    .py(px(32.))
                     .text_size(px(13.))
                     .text_color(rgb(C_MUTED))
-                    .child("此目录下没有子目录")
-                    .child("可以直接挂载当前目录")
+                    .child("此目录下没有子文件夹")
+                    .child("可以直接进入下一步，挂载当前目录")
                     .into_any_element(),
             );
         } else {
-            for dir in self.mount_dirs.clone() {
-                let dir_click = dir.clone();
+            for dir in self.wizard.dirs.clone() {
+                let d = dir.clone();
                 let row = div()
-                    .id(SharedString::from(format!("dir-{}", dir)))
+                    .id(SharedString::from(format!("wiz-dir-{}", dir)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(8.))
+                    .py(px(10.))
+                    .rounded(px(9.))
                     .border_1()
                     .border_color(rgb(C_BORDER))
                     .bg(rgb(C_RAISED))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(C_PLASTIC)))
+                    .hover(|s| s.bg(rgb(C_PRIMARY_WASH)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let joined = rclone::join_remote(&[&this.wizard.sub, &d]);
+                        this.wizard.sub = joined;
+                        this.load_dirs(cx);
+                    }))
                     .child(
                         div()
                             .flex()
@@ -2628,106 +2617,38 @@ impl AppView {
                                     .child(dir),
                             ),
                     )
-                    .child(legend("进入 ›", C_MUTED))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let joined = rclone::join_remote(&[&this.mount_sub, &dir_click]);
-                        this.mount_sub = joined;
-                        this.load_dirs(cx);
-                    }));
-                dir_children.push(row.into_any_element());
+                    .child(legend("进入 ›", C_MUTED));
+                list_children.push(row.into_any_element());
             }
         }
 
-        let selected_label = mounts::make_label(
-            &conn.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
-            &self.mount_sub,
-        );
-        let default_target = if cfg!(windows) {
-            let planned = self
-                .mount_win_drive
-                .clone()
-                .or_else(|| mounts::pick_drive(None))
-                .unwrap_or_else(|| "X:".into());
-            format!("挂载到 {planned}")
-        } else {
-            let custom = self.mount_mac_path.read(cx).value().trim().to_string();
-            let target = if custom.is_empty() {
-                mounts::resolve_target(
-                    &mounts::MountSpec {
-                        id: String::new(),
-                        storage_id: String::new(),
-                        path: self.mount_sub.clone(),
-                        label: selected_label.clone(),
-                        prefs: MountPrefs::default(),
-                        target: None,
-                    },
-                    &conn.clone().unwrap_or_else(|| {
-                        Connection::new("", Protocol::S3, ProtocolConfig::S3(S3Config::default()))
-                    }),
-                    &self.config.settings,
-                )
-                .unwrap_or_else(|_| "默认路径".into())
-            } else {
-                custom
-            };
-            format!("挂载到 {}", target)
-        };
-
-        let right = panel()
-            .flex_1()
+        let body = panel()
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .mb(px(8.))
+                    .gap(px(9.))
+                    .child(icon_tile(protocol_glyph(conn.protocol), true))
                     .child(
                         div()
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(icon_tile("▸", true))
+                            .flex_col()
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(legend("③ 选择目录", C_MUTED))
-                                    .child(
-                                        div()
-                                            .text_size(px(20.))
-                                            .font_weight(FontWeight(500.))
-                                            .child(storage_label),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(6.))
-                            .child(
-                                key("dir-up", "↑ 上一级", KeyTone::Plastic, true).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let mut parts: Vec<String> = this
-                                            .mount_sub
-                                            .split('/')
-                                            .filter(|s| !s.is_empty())
-                                            .map(|s| s.to_string())
-                                            .collect();
-                                        parts.pop();
-                                        this.mount_sub = parts.join("/");
-                                        this.load_dirs(cx);
-                                    }),
-                                ),
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(root_label),
                             )
-                            .child(
-                                key("dir-refresh", "刷新", KeyTone::Plastic, true).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx)),
-                                ),
-                            ),
+                            .child(legend("选择要挂载的目录", C_MUTED)),
+                    )
+                    .child(div().flex_1())
+                    .child(up)
+                    .child(
+                        key("wiz-refresh", "刷新", KeyTone::Plastic, true).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.load_dirs(cx),
+                        )),
                     ),
             )
             .child(
@@ -2736,122 +2657,412 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(34.))
-                    .px(px(10.))
-                    .rounded(px(6.))
+                    .mt(px(10.))
+                    .px(px(12.))
+                    .h(px(36.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(C_BORDER))
                     .bg(rgb(C_PLASTIC_DEEP))
-                    .child(badge("固定桶", C_PRIMARY, false))
-                    .child(mono(crumb, C_FG)),
+                    .child(legend("当前目录", C_MUTED))
+                    .child(mono(path_text.clone(), C_FG)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(7.))
-                    .flex_1()
-                    .min_h(px(0.))
                     .mt(px(10.))
-                    .children(dir_children),
+                    .children(list_children),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .mt(px(10.))
-                    .pt(px(10.))
+                    .gap(px(8.))
+                    .mt(px(14.))
+                    .pt(px(12.))
                     .border_t_1()
                     .border_color(rgb(C_BORDER))
+                    .child(
+                        key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.wizard.step = 0;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        key(
+                            "wiz-step1-next",
+                            "下一步：挂载选项 →",
+                            KeyTone::Run,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.wizard.step = 2;
+                            cx.notify();
+                        })),
+                    ),
+            );
+
+        div()
+            .id("wiz-scroll-1")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(div().mt(px(14.)).child(body))
+            .into_any_element()
+    }
+
+fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.wizard.edit_id.is_some();
+        let Some(conn) = self
+            .wizard
+            .storage_id
+            .as_ref()
+            .and_then(|id| self.config.connection(id))
+            .cloned()
+        else {
+            self.wizard.step = 0;
+            return self.render_wizard_storage(cx);
+        };
+        let label = mounts::make_label(&conn.name, &self.wizard.sub);
+
+        // 概要
+        let summary = panel()
+            .bg(rgb(C_PLASTIC))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon_tile(protocol_glyph(conn.protocol), true))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(legend("已选目录", C_MUTED))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(mono(
-                                        if self.mount_sub.is_empty() {
-                                            "/".to_string()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight(600.))
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_MUTED))
+                                    .child(format!(
+                                        "{} · {} › {}",
+                                        conn.name,
+                                        conn.bucket_or_name(),
+                                        if self.wizard.sub.is_empty() {
+                                            "根目录".to_string()
                                         } else {
-                                            format!("/{}", self.mount_sub)
-                                        },
-                                        C_FG,
-                                    ))
-                                    .child(badge(selected_label, C_PRIMARY, false)),
+                                            self.wizard.sub.clone()
+                                        }
+                                    )),
                             ),
                     )
+                    .child(div().flex_1())
+                    .child(badge(conn.protocol.badge(), C_FG, false)),
+            );
+
+        // 挂载位置
+        let mut options = panel().mt(px(12.)).child(legend("挂载位置", C_MUTED)).child(
+            div().flex().flex_col().gap(px(12.)).mt(px(10.)),
+        );
+
+        #[cfg(windows)]
+        {
+            let mut type_row = div().flex().flex_row().gap(px(8.));
+            for dt in [DriveType::Local, DriveType::Network] {
+                let selected = self.wizard.drive_type == dt;
+                let icon = match dt {
+                    DriveType::Local => "▣ 本地盘",
+                    DriveType::Network => "⇄ 网络驱动器",
+                };
+                type_row = type_row.child(
+                    seg(
+                        SharedString::from(format!("wiz-drive-{}", dt.label())),
+                        icon,
+                        selected,
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.wizard.drive_type = dt;
+                        cx.notify();
+                    })),
+                );
+            }
+            options = options.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(legend("驱动器类型", C_MUTED))
+                    .child(type_row)
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(C_MUTED))
+                            .child("本地盘显示为固定磁盘；网络驱动器以网络位置方式映射。"),
+                    ),
+            );
+
+            let available = mounts::available_drives();
+            let chosen = self
+                .wizard
+                .win_drive
+                .clone()
+                .filter(|d| available.contains(d))
+                .or_else(|| mounts::pick_drive(None));
+            let mut grid = div().flex().flex_row().flex_wrap().gap(px(6.));
+            if available.is_empty() {
+                grid = grid.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(C_DANGER))
+                        .child("没有空闲盘符，请先释放一个驱动器号"),
+                );
+            } else {
+                for d in available.iter().take(20) {
+                    let is_sel = chosen.as_deref() == Some(d.as_str());
+                    let letter = d.clone();
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!("wiz-letter-{}", d)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(52.))
+                            .h(px(34.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(if is_sel { C_PRIMARY } else { C_BORDER }))
+                            .bg(rgb(if is_sel { C_PRIMARY_WASH } else { C_PLASTIC }))
+                            .text_color(rgb(if is_sel { C_PRIMARY } else { C_FG }))
+                            .font_family(mono_font())
+                            .text_size(px(13.))
+                            .font_weight(FontWeight(600.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(C_PRIMARY_WASH)))
+                            .child(d.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.wizard.win_drive = Some(letter.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            options = options.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(legend("盘符（自动列出空闲盘符）", C_MUTED))
+                    .child(grid),
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = &mut options;
+            options = options.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(legend("挂载路径", C_MUTED))
                     .child(
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(8.))
-                            .child(
-                                key("mount-cancel", "取消", KeyTone::Plastic, false).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.goto(Screen::Mounts, cx)
-                                    }),
-                                ),
-                            )
-                            .child(
-                                key(
-                                    "mount-confirm",
-                                    if self.mount_busy {
-                                        "挂载中…".to_string()
-                                    } else {
-                                        default_target
-                                    },
-                                    KeyTone::Run,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.confirm_new_mount(cx)
-                                })),
-                            ),
+                            .items_center()
+                            .h(px(38.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(C_BORDER))
+                            .bg(rgb(C_PLASTIC))
+                            .child(self.wizard.mac_path.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(C_MUTED))
+                            .child(format!(
+                                "留空则挂载到默认路径（{} 下的同名目录），目录不存在会自动创建；权限不足时会弹出系统密码框。",
+                                self.config.settings.mac_root
+                            )),
                     ),
+            );
+        }
+
+        // 缓存模式
+        let mut cache_row = div().flex().flex_row().gap(px(8.));
+        for mode in CacheMode::ALL {
+            let selected = self.wizard.cache == mode;
+            cache_row = cache_row.child(
+                seg(
+                    SharedString::from(format!("wiz-cache-{}", mode.label())),
+                    mode.label(),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.wizard.cache = mode;
+                    cx.notify();
+                })),
+            );
+        }
+        options = options.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(legend("缓存模式", C_MUTED))
+                .child(cache_row)
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(C_MUTED))
+                        .child("Full：读写都走本地缓存，兼容性最好；Off：不缓存，适合只读或大文件流式访问。"),
+                ),
+        );
+
+        // 只读
+        let ro = self.wizard.read_only;
+        options = options.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight(600.))
+                                .child("只读挂载"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(C_MUTED))
+                                .child("开启后本地无法写入或删除云端文件"),
+                        ),
+                )
+                .child(
+                    toggle_switch("wiz-ro", ro).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            this.wizard.read_only = !this.wizard.read_only;
+                            cx.notify();
+                        },
+                    )),
+                ),
+        );
+
+        let mut footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(14.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(rgb(C_BORDER));
+        if let Some(id) = self.wizard.edit_id.clone() {
+            footer = footer.child(
+                key("wiz-remove", "移除挂载配置", KeyTone::Stop, true).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.remove_mount(&id, cx),
+                )),
+            );
+        }
+        footer = footer
+            .child(
+                key("wiz-step2-back", "← 上一步", KeyTone::Plastic, false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.wizard.step = 1;
+                        this.load_dirs(cx);
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .child(
+                key("wiz-step2-cancel", "取消", KeyTone::Plastic, false).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.screen = Screen::Mounts;
+                        this.status = None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                key(
+                    "wiz-confirm",
+                    if self.wizard.busy {
+                        "挂载中…".to_string()
+                    } else if editing {
+                        "保存并挂载".to_string()
+                    } else {
+                        "挂载".to_string()
+                    },
+                    KeyTone::Run,
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.confirm_wizard(cx))),
             );
 
         div()
+            .id("wiz-scroll-2")
             .flex()
-            .flex_row()
-            .gap(px(12.))
+            .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(left)
-            .child(right)
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .mt(px(14.))
+                    .child(summary)
+                    .child(options)
+                    .child(footer),
+            )
             .into_any_element()
     }
 
     // ───────────── 渲染：设置页 ─────────────
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (update_badge, update_badge_color, notes, available) = match &self.update {
-            UpdateState::Idle => (Some("尚未检查".to_string()), C_MUTED, None, None),
-            UpdateState::Checking => (Some("检查中…".to_string()), C_PRIMARY, None, None),
-            UpdateState::UpToDate => (Some("已是最新".to_string()), C_ACCENT, None, None),
+        let (update_badge, badge_color, notes, available) = match &self.update {
+            UpdateState::Idle => ("尚未检查".to_string(), C_MUTED, None, None),
+            UpdateState::Checking => ("检查中…".to_string(), C_PRIMARY, None, None),
+            UpdateState::UpToDate => ("已是最新".to_string(), C_ACCENT, None, None),
             UpdateState::Available(info) => (
-                Some(format!("有新版本 v{}", info.version)),
+                format!("有新版本 v{}", info.version),
                 C_ACCENT,
                 Some(info.notes.clone()),
                 Some(info.clone()),
             ),
-            UpdateState::Downloading => (Some("下载中…".to_string()), C_PRIMARY, None, None),
-            UpdateState::Ready(msg) => (Some(msg.clone()), C_ACCENT, None, None),
-            UpdateState::Error(e) => (Some(format!("检查失败：{e}")), C_DANGER, None, None),
+            UpdateState::Downloading => ("下载中…".to_string(), C_PRIMARY, None, None),
+            UpdateState::Ready(msg) => (msg.clone(), C_ACCENT, None, None),
+            UpdateState::Error(e) => (format!("检查失败：{e}"), C_DANGER, None, None),
         };
 
-        let mut update_head = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+        // 1. 在线升级
+        let mut update_card = panel()
             .child(
                 div()
                     .flex()
@@ -2864,27 +3075,24 @@ impl AppView {
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(legend("在线升级", C_MUTED))
+                            .flex_1()
                             .child(
                                 div()
-                                    .text_size(px(21.))
-                                    .font_weight(FontWeight(500.))
-                                    .child(format!("当前 v{}", update::CURRENT_VERSION)),
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight(600.))
+                                    .child("在线升级"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_MUTED))
+                                    .child(format!(
+                                        "当前版本 v{} · 更新来自 GitHub Releases（yh4922/cloudfile）",
+                                        update::CURRENT_VERSION
+                                    )),
                             ),
-                    ),
-            );
-        if let Some(text) = update_badge {
-            update_head = update_head.child(badge(text, update_badge_color, true));
-        }
-
-        let mut update_panel = panel()
-            .child(update_head)
-            .child(
-                div()
-                    .mt(px(8.))
-                    .text_size(px(13.))
-                    .text_color(rgb(C_MUTED))
-                    .child("更新来自 GitHub Releases（yh4922/cloudfile）。下载完成后在退出时替换程序，下次启动生效。"),
+                    )
+                    .child(badge(update_badge, badge_color, true)),
             );
         if let Some(n) = notes {
             let lines: Vec<AnyElement> = n
@@ -2900,12 +3108,12 @@ impl AppView {
                 })
                 .collect();
             if !lines.is_empty() {
-                update_panel = update_panel.child(
+                update_card = update_card.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .mt(px(8.))
+                        .mt(px(10.))
                         .p(px(10.))
                         .rounded(px(8.))
                         .border_1()
@@ -2916,7 +3124,7 @@ impl AppView {
                 );
             }
         }
-        let mut update_actions = div().flex().flex_row().gap(px(8.)).mt(px(10.)).child(
+        let mut update_actions = div().flex().flex_row().gap(px(8.)).mt(px(12.)).child(
             key(
                 "update-check",
                 if self.update_busy { "请稍候…" } else { "检查更新" },
@@ -2939,77 +3147,75 @@ impl AppView {
                 })),
             );
         }
-        update_panel = update_panel.child(update_actions);
+        update_card = update_card.child(update_actions);
 
-        // 默认值
+        // 2. 启动
+        let autostart_on = self.autostart;
+        let startup_card = panel()
+            .mt(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight(600.))
+                                    .child("开机自启动"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(C_MUTED))
+                                    .child("登录系统后自动启动 CloudFile 并恢复上次的挂载"),
+                            ),
+                    )
+                    .child(badge(
+                        if autostart_on { "已开启" } else { "已关闭" },
+                        if autostart_on { C_ACCENT } else { C_MUTED },
+                        true,
+                    ))
+                    .child(toggle_switch("autostart-toggle", autostart_on).on_click(cx.listener(
+                        |this, _: &ClickEvent, _, cx| {
+                            let next = !this.autostart;
+                            match autostart::set_enabled(next) {
+                                Ok(()) => {
+                                    this.autostart = next;
+                                    this.status = Some((
+                                        if next {
+                                            "已开启开机自启动".into()
+                                        } else {
+                                            "已关闭开机自启动".into()
+                                        },
+                                        true,
+                                    ));
+                                }
+                                Err(e) => this.status = Some((e, false)),
+                            }
+                            cx.notify();
+                        },
+                    ))),
+            );
+
+        // 3. 挂载默认值
         let settings = self.config.settings.clone();
-        let setting_toggle = |label: &str,
-                              on_label: &str,
-                              off_label: &str,
-                              on: bool,
-                              id_prefix: &str,
-                              cx: &mut Context<Self>,
-                              set: fn(&mut Settings, bool)| {
-            let _ = label;
-            key(
-                format!("{id_prefix}-on"),
-                on_label.to_string(),
-                if on { KeyTone::Seated } else { KeyTone::Plastic },
-                false,
-            )
-            .flex_1()
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                set(&mut this.config.settings, true);
-                let _ = this.config.save();
-                cx.notify();
-            }));
-            key(
-                format!("{id_prefix}-off"),
-                off_label.to_string(),
-                if !on { KeyTone::Seated } else { KeyTone::Plastic },
-                false,
-            )
-        };
-        let _ = setting_toggle;
-
-        let auto_check = settings.auto_check_update;
-        let mut row_auto = div().flex().flex_col().gap(px(5.)).flex_1().child(legend("启动时检查更新", C_MUTED)).child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(6.))
-                .child(
-                    key("auto-check-on", "开启", if auto_check { KeyTone::Seated } else { KeyTone::Plastic }, false)
-                        .flex_1()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.config.settings.auto_check_update = true;
-                            let _ = this.config.save();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    key("auto-check-off", "关闭", if !auto_check { KeyTone::Seated } else { KeyTone::Plastic }, false)
-                        .flex_1()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.config.settings.auto_check_update = false;
-                            let _ = this.config.save();
-                            cx.notify();
-                        })),
-                ),
-        );
-        let _ = &mut row_auto;
-
-        let mut cache_row = div().flex().flex_row().gap(px(6.));
+        let mut cache_row = div().flex().flex_row().gap(px(8.));
         for mode in CacheMode::ALL {
             let selected = settings.default_cache == mode;
             cache_row = cache_row.child(
-                key(
+                seg(
                     SharedString::from(format!("set-cache-{}", mode.label())),
                     mode.label(),
-                    if selected { KeyTone::Seated } else { KeyTone::Plastic },
-                    false,
+                    selected,
                 )
-                .flex_1()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.config.settings.default_cache = mode;
                     let _ = this.config.save();
@@ -3019,40 +3225,15 @@ impl AppView {
         }
 
         let ro = settings.default_read_only;
-        let ro_row = div()
-            .flex()
-            .flex_row()
-            .gap(px(6.))
-            .child(
-                key("set-ro-off", "关闭", if !ro { KeyTone::Seated } else { KeyTone::Plastic }, false)
-                    .flex_1()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.config.settings.default_read_only = false;
-                        let _ = this.config.save();
-                        cx.notify();
-                    })),
-            )
-            .child(
-                key("set-ro-on", "开启", if ro { KeyTone::Seated } else { KeyTone::Plastic }, false)
-                    .flex_1()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.config.settings.default_read_only = true;
-                        let _ = this.config.save();
-                        cx.notify();
-                    })),
-            );
-
-        let mut dtype_row = div().flex().flex_row().gap(px(6.));
+        let mut dtype_row = div().flex().flex_row().gap(px(8.));
         for dt in [DriveType::Local, DriveType::Network] {
             let selected = settings.default_drive_type == dt;
             dtype_row = dtype_row.child(
-                key(
+                seg(
                     SharedString::from(format!("set-drive-{}", dt.label())),
                     dt.label(),
-                    if selected { KeyTone::Seated } else { KeyTone::Plastic },
-                    false,
+                    selected,
                 )
-                .flex_1()
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.config.settings.default_drive_type = dt;
                     let _ = this.config.save();
@@ -3061,160 +3242,173 @@ impl AppView {
             );
         }
 
-        let defaults_panel = panel()
-            .flex_1()
+        let defaults_card = panel()
             .mt(px(12.))
-            .child(legend("挂载默认值", C_MUTED))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .mt(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(12.))
-                            .child(row_auto)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .flex_1()
-                                    .child(legend("默认缓存模式", C_MUTED))
-                                    .child(cache_row),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .flex_1()
-                                    .child(legend("默认只读", C_MUTED))
-                                    .child(ro_row),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .flex_1()
-                                    .child(legend("Windows 驱动器类型", C_MUTED))
-                                    .child(dtype_row),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(labeled("macOS 挂载根目录", &self.mac_root_input))
-                            .child(
-                                key("set-mac-root-save", "保存", KeyTone::Plastic, false).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        let v = this.mac_root_input.read(cx).value().trim().to_string();
-                                        this.config.settings.mac_root = if v.is_empty() { "~/CloudFile".into() } else { v };
-                                        match this.config.save() {
-                                            Ok(()) => this.status = Some(("已保存默认值".into(), true)),
-                                            Err(e) => this.status = Some((e, false)),
-                                        }
-                                        cx.notify();
-                                    }),
-                                ),
-                            ),
-                    ),
-            );
-
-        // 右侧：启动 / 运行环境 / 关于
-        let autostart_on = self.autostart;
-        let startup_panel = panel()
-            .child(legend("启动", C_MUTED))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .mt(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight(500.))
-                                    .child("开机自启动"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(C_MUTED))
-                                    .child("登录系统后自动启动 CloudFile 并恢复挂载"),
-                            ),
-                    )
-                    .child(
-                        toggle_switch("autostart-toggle", autostart_on).on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                let next = !this.autostart;
-                                match autostart::set_enabled(next) {
-                                    Ok(()) => {
-                                        this.autostart = next;
-                                        let msg = if next { "已开启开机自启动" } else { "已关闭开机自启动" };
-                                        this.status = Some((msg.into(), true));
-                                    }
-                                    Err(e) => {
-                                        this.status = Some((e, false));
-                                    }
-                                }
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                    .text_size(px(15.))
+                    .font_weight(FontWeight(600.))
+                    .child("挂载默认值"),
             )
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .mt(px(8.))
-                    .child(legend("当前状态", C_MUTED))
-                    .child(badge(
-                        if autostart_on { "已开启" } else { "已关闭" },
-                        if autostart_on { C_ACCENT } else { C_MUTED },
-                        true,
-                    )),
+                    .flex_col()
+                    .gap(px(12.))
+                    .mt(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .flex_1()
+                                    .child(legend("默认缓存模式", C_MUTED))
+                                    .child(cache_row),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .w(px(240.))
+                                    .child(legend("默认只读", C_MUTED))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .h(px(34.))
+                                            .gap(px(8.))
+                                            .child(
+                                                badge(
+                                                    if ro { "开启" } else { "关闭" },
+                                                    if ro { C_PRIMARY } else { C_MUTED },
+                                                    false,
+                                                ),
+                                            )
+                                            .child(toggle_switch("set-ro", ro).on_click(
+                                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    let next = !this.config.settings.default_read_only;
+                                                    this.config.settings.default_read_only = next;
+                                                    let _ = this.config.save();
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(legend("Windows 驱动器类型", C_MUTED))
+                            .child(dtype_row),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(legend("macOS 挂载根目录", C_MUTED))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .flex_1()
+                                            .h(px(38.))
+                                            .px(px(10.))
+                                            .bg(rgb(C_PLASTIC))
+                                            .border_1()
+                                            .border_color(rgb(C_BORDER))
+                                            .rounded(px(7.))
+                                            .child(self.mac_root_input.clone()),
+                                    )
+                                    .child(
+                                        key("set-mac-root-save", "保存", KeyTone::Plastic, false)
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    let v = this
+                                                        .mac_root_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .trim()
+                                                        .to_string();
+                                                    this.config.settings.mac_root = if v.is_empty() {
+                                                        "~/CloudFile".into()
+                                                    } else {
+                                                        v
+                                                    };
+                                                    match this.config.save() {
+                                                        Ok(()) => {
+                                                            this.status = Some((
+                                                                "已保存挂载默认值".into(),
+                                                                true,
+                                                            ))
+                                                        }
+                                                        Err(e) => {
+                                                            this.status = Some((e, false))
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(C_MUTED))
+                                    .child("留空或相对路径无效时回退为 ~/CloudFile/<挂载名>"),
+                            ),
+                    ),
             );
 
+        // 4. 运行环境
         let fuse_label = if cfg!(target_os = "macos") {
-            if self.engine.fuse_t { "1.2.9" } else { "未安装" }
+            if self.engine.fuse_t {
+                "已安装".to_string()
+            } else {
+                "首次挂载自动安装".to_string()
+            }
         } else {
-            "仅 macOS"
+            "仅 macOS".to_string()
         };
         let winfsp_label = if cfg!(windows) {
-            if self.engine.winfsp { "已安装" } else { "未安装" }
+            if self.engine.winfsp {
+                "已安装".to_string()
+            } else {
+                "未安装（挂载前请安装 WinFsp 2.x）".to_string()
+            }
         } else {
-            "仅 Windows"
+            "仅 Windows".to_string()
         };
         let env_rows = [
-            ("rclone 引擎", self.engine.version.clone().unwrap_or_else(|| "未找到".into()), self.engine.version.is_some()),
-            ("WinFsp 驱动", winfsp_label.to_string(), self.engine.winfsp),
-            ("macOS FUSE-T", fuse_label.to_string(), self.engine.fuse_t),
+            (
+                "rclone 引擎",
+                self.engine
+                    .version
+                    .clone()
+                    .unwrap_or_else(|| "未找到".into()),
+                self.engine.version.is_some(),
+            ),
+            ("WinFsp 驱动", winfsp_label, self.engine.winfsp),
+            ("macOS FUSE-T", fuse_label, self.engine.fuse_t),
             ("凭据存储", "系统钥匙串".to_string(), true),
         ];
-        let mut env_list = div().flex().flex_col().gap(px(8.)).mt(px(8.));
+        let mut env_list = div().flex().flex_col().gap(px(8.)).mt(px(10.));
         for (label, value, live) in env_rows {
             env_list = env_list.child(
                 div()
@@ -3225,57 +3419,90 @@ impl AppView {
                     .child(div().flex_1().text_size(px(13.)).child(label))
                     .child(badge(
                         value,
-                        if live { C_ACCENT } else { 0xa86a00 },
+                        if live { C_ACCENT } else { C_WARN },
                         live,
                     )),
             );
         }
-        let env_panel = panel().mt(px(12.)).child(legend("运行环境", C_MUTED)).child(env_list);
-
-        let about_panel = panel()
+        let env_card = panel()
             .mt(px(12.))
-            .child(legend("关于", C_MUTED))
             .child(
                 div()
-                    .mt(px(6.))
+                    .text_size(px(15.))
+                    .font_weight(FontWeight(600.))
+                    .child("运行环境"),
+            )
+            .child(env_list);
+
+        let column = div()
+            .flex()
+            .flex_col()
+            .w(px(760.))
+            .child(update_card)
+            .child(startup_card)
+            .child(defaults_card)
+            .child(env_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .mt(px(14.))
                     .text_size(px(12.))
                     .text_color(rgb(C_MUTED))
-                    .child("CloudFile 把 S3 兼容存储（固定桶）、SFTP 与 WebDAV 挂载为 Windows 驱动器或 macOS 目录。"),
-            )
-            .child(
-                div()
-                    .mt(px(8.))
-                    .font_family(mono_font())
-                    .text_size(px(11.))
-                    .text_color(rgb(C_FG))
+                    .child("CloudFile 把 S3 兼容存储（固定桶）、SFTP 与 WebDAV 挂载为本地驱动器或目录。")
                     .child("github.com/yh4922/cloudfile"),
             );
 
-        let left = div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .flex_1()
-            .min_w(px(0.))
-            .child(update_panel)
-            .child(defaults_panel);
-        let right = div()
-            .flex()
-            .flex_col()
-            .w(px(328.))
-            .child(startup_panel)
-            .child(env_panel)
-            .child(about_panel);
-
         div()
             .flex()
-            .flex_row()
-            .gap(px(12.))
+            .flex_col()
             .flex_1()
             .min_h(px(0.))
-            .child(left)
-            .child(right)
+            .child(self.render_header(
+                "设置",
+                "版本更新、开机自启动与挂载默认值",
+                None,
+            ))
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(div().mt(px(14.)).child(column)),
+            )
             .into_any_element()
+    }
+}
+
+/// 连接在概要里显示的存储位置说明。
+trait ConnectionSummaryExt {
+    fn bucket_or_name(&self) -> String;
+}
+
+impl ConnectionSummaryExt for Connection {
+    fn bucket_or_name(&self) -> String {
+        match &self.config {
+            ProtocolConfig::S3(c) => c.bucket.clone(),
+            ProtocolConfig::Sftp(c) => {
+                if c.remote_path.is_empty() {
+                    "~".into()
+                } else {
+                    format!("/{}", c.remote_path.trim_matches('/'))
+                }
+            }
+            ProtocolConfig::WebDav(c) => {
+                if c.remote_path.is_empty() {
+                    "/".into()
+                } else {
+                    format!("/{}", c.remote_path.trim_matches('/'))
+                }
+            }
+        }
     }
 }
 
@@ -3283,50 +3510,55 @@ impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match self.screen {
             Screen::Mounts => self.render_mounts(cx),
-            Screen::MountNew => self.render_mount_new(cx),
             Screen::Storages => self.render_storages(cx),
-            Screen::StorageNew => self.render_storage_new(cx),
             Screen::Settings => self.render_settings(cx),
+            Screen::StorageForm => self.render_storage_form(cx),
+            Screen::MountWizard => self.render_wizard(cx),
         };
+        let status_banner = self.render_status_banner(cx);
+
+        let mut main = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .px(px(24.))
+            .pt(px(18.))
+            .pb(px(12.));
+        if let Some(banner) = status_banner {
+            main = main.child(banner);
+        }
+        main = main.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .mt(px(2.))
+                .child(content),
+        );
 
         div()
             .size_full()
             .bg(rgb(C_SURFACE))
             .text_color(rgb(C_FG))
+            .text_size(px(13.))
             .font_family(ui_font())
-            .text_size(px(14.))
-            .flex()
-            .flex_col()
-            .px(px(26.))
-            .pt(px(12.))
-            .pb(px(12.))
+            .p(px(14.))
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .mb(px(8.))
-                    .child(legend("HARDWARE TACTILE", C_MUTED))
-                    .child(legend(format!("CloudFile · {}", self.subtitle()), C_MUTED)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
                     .bg(rgb(C_PLASTIC))
                     .border_1()
                     .border_color(rgb(C_BORDER))
                     .rounded(px(20.))
-                    .px(px(22.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .child(self.render_nameplate())
-                    .child(self.render_nav(cx))
-                    .child(content)
-                    .child(self.render_footer()),
+                    .overflow_hidden()
+                    .child(self.render_sidebar(cx))
+                    .child(main),
             )
     }
 }

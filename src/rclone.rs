@@ -185,6 +185,12 @@ pub fn list_dirs(conn: &Connection, secret: &Secret, sub: &str) -> Result<Vec<St
         .arg("/")
         .arg("--retries")
         .arg("1")
+        .arg("--low-level-retries")
+        .arg("1")
+        .arg("--contimeout")
+        .arg("8s")
+        .arg("--timeout")
+        .arg("15s")
         .arg(remote_spec(conn, sub));
     let out = run_capture(cmd)?;
     let mut dirs: Vec<String> = out
@@ -206,6 +212,12 @@ pub fn test_connection(conn: &Connection, secret: &Secret) -> Result<u128, Strin
         .arg("1")
         .arg("--retries")
         .arg("1")
+        .arg("--low-level-retries")
+        .arg("1")
+        .arg("--contimeout")
+        .arg("8s")
+        .arg("--timeout")
+        .arg("15s")
         .arg(remote_spec(conn, ""));
     let start = std::time::Instant::now();
     run_capture(cmd)?;
