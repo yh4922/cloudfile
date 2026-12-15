@@ -4,34 +4,43 @@ use crate::config::{
 };
 use crate::ui::input::TextInput;
 use crate::{autostart, logbus, mounts, rclone, secrets, update};
+#[cfg(not(target_os = "windows"))]
+use gpui::MouseButton;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+    IntoElement, Render, SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
+    rgb,
 };
 use std::collections::HashMap;
 use std::time::Duration;
 use update::ReleaseInfo;
 
-// ───────────────────────── 配色（Hardware Tactile · 冷调现代化） ─────────────────────────
+// ───────────────────────── 配色（Clean Neutral · 钴蓝强调） ─────────────────────────
 
-const C_SURFACE: u32 = 0xeef0f3;
-const C_FG: u32 = 0x171a21;
-const C_RAISED: u32 = 0xfbfcfd;
-const C_MUTED: u32 = 0x5b6473;
-const C_ACCENT: u32 = 0x12805c;
-const C_ACCENT_WASH: u32 = 0xe6f3ed;
-const C_DANGER: u32 = 0xb42318;
-const C_DANGER_DEEP: u32 = 0x7a1a12;
-const C_DANGER_WASH: u32 = 0xfde8e6;
-const C_BORDER: u32 = 0xc5ccd7;
-const C_PRIMARY: u32 = 0x2f6bf6;
-const C_PRIMARY_DEEP: u32 = 0x1b4fd1;
-const C_PRIMARY_WASH: u32 = 0xe7eefd;
-const C_PLASTIC: u32 = 0xf4f6f9;
-const C_PLASTIC_DEEP: u32 = 0xe2e6ed;
-const C_SIDEBAR: u32 = 0xe8ecf2;
-const C_ALUMINUM_DEEP: u32 = 0xaab3c0;
-const C_WARN: u32 = 0xa86a00;
+/// 应用画布（页面背景）
+const C_SURFACE: u32 = 0xf5f6f8;
+const C_FG: u32 = 0x161c28;
+/// 卡片 / 面板
+const C_RAISED: u32 = 0xffffff;
+const C_MUTED: u32 = 0x6b7385;
+const C_ACCENT: u32 = 0x0e7c61;
+const C_ACCENT_WASH: u32 = 0xe8f6f1;
+const C_ACCENT_BORDER: u32 = 0xb9dccf;
+const C_DANGER: u32 = 0xc9362b;
+const C_DANGER_DEEP: u32 = 0x9e2a22;
+const C_DANGER_WASH: u32 = 0xfdecea;
+const C_DANGER_BORDER: u32 = 0xf0c6c2;
+const C_BORDER: u32 = 0xe4e8ef;
+const C_CONTROL: u32 = 0xd6dde8;
+const C_PRIMARY: u32 = 0x2563eb;
+const C_PRIMARY_DEEP: u32 = 0x1d4ed8;
+const C_PRIMARY_WASH: u32 = 0xeef4ff;
+const C_PLASTIC: u32 = 0xf7f8fa;
+const C_PLASTIC_DEEP: u32 = 0xeef1f6;
+const C_SIDEBAR: u32 = 0xffffff;
+const C_ALUMINUM_DEEP: u32 = 0xb4bccb;
+const C_WARN: u32 = 0x9a6700;
+const C_TITLEBAR: u32 = 0xffffff;
 const WHITE: u32 = 0xffffff;
 
 fn ui_font() -> &'static str {
@@ -64,13 +73,13 @@ enum KeyTone {
 fn key_colors(tone: KeyTone) -> (u32, u32, u32, u32) {
     // (bg, border, fg, hover bg)
     match tone {
-        KeyTone::Plastic => (C_PLASTIC, C_BORDER, C_FG, 0xffffff),
-        KeyTone::Run => (C_PRIMARY, C_PRIMARY_DEEP, WHITE, 0x3f79f8),
-        KeyTone::Stop => (C_DANGER, C_DANGER_DEEP, WHITE, 0xc53025),
-        KeyTone::Seated => (C_PLASTIC_DEEP, C_PRIMARY, C_PRIMARY, C_PLASTIC_DEEP),
+        KeyTone::Plastic => (C_RAISED, C_CONTROL, C_FG, C_PLASTIC),
+        KeyTone::Run => (C_PRIMARY, C_PRIMARY_DEEP, WHITE, 0x3b76f6),
+        KeyTone::Stop => (C_DANGER, C_DANGER_DEEP, WHITE, 0xd6453a),
+        KeyTone::Seated => (C_PRIMARY_WASH, C_PRIMARY, C_PRIMARY, C_PRIMARY_WASH),
         KeyTone::Outline => (C_RAISED, C_PRIMARY, C_PRIMARY, C_PRIMARY_WASH),
-        KeyTone::Ghost => (C_RAISED, C_BORDER, C_MUTED, C_PLASTIC_DEEP),
-        KeyTone::DangerGhost => (C_RAISED, 0xe0a9a3, C_DANGER, C_DANGER_WASH),
+        KeyTone::Ghost => (C_RAISED, C_RAISED, C_MUTED, C_PLASTIC),
+        KeyTone::DangerGhost => (C_RAISED, C_DANGER_BORDER, C_DANGER, C_DANGER_WASH),
     }
 }
 
@@ -115,14 +124,14 @@ fn seg(id: impl Into<SharedString>, label: impl Into<String>, selected: bool) ->
         .flex_1()
         .h(px(34.))
         .rounded(px(7.))
-        .bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC }))
+        .bg(rgb(if selected { C_PRIMARY_WASH } else { C_RAISED }))
         .border_1()
-        .border_color(rgb(if selected { C_PRIMARY } else { C_BORDER }))
+        .border_color(rgb(if selected { C_PRIMARY } else { C_CONTROL }))
         .text_color(rgb(if selected { C_PRIMARY } else { C_MUTED }))
         .text_size(px(12.))
         .font_weight(FontWeight(600.))
         .cursor_pointer()
-        .hover(move |s| s.bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC_DEEP })))
+        .hover(move |s| s.bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC })))
         .child(label)
 }
 
@@ -157,7 +166,7 @@ fn badge(text: impl Into<String>, tone: u32, with_dot: bool) -> Div {
         .rounded(px(6.))
         .border_1()
         .border_color(rgb(C_BORDER))
-        .bg(rgb(C_RAISED))
+        .bg(rgb(C_PLASTIC))
         .text_size(px(11.))
         .font_weight(FontWeight(600.))
         .text_color(rgb(tone))
@@ -190,8 +199,8 @@ fn icon_tile(glyph: &str, active: bool) -> Div {
         .size(px(34.))
         .rounded(px(9.))
         .border_1()
-        .border_color(rgb(if active { C_PRIMARY } else { C_BORDER }))
-        .bg(rgb(if active { C_PRIMARY_WASH } else { C_PLASTIC_DEEP }))
+        .border_color(rgb(if active { 0xc7d8fb } else { C_BORDER }))
+        .bg(rgb(if active { C_PRIMARY_WASH } else { C_PLASTIC }))
         .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
         .text_size(px(16.))
         .child(glyph.to_string())
@@ -212,10 +221,10 @@ fn labeled(label: &str, input: &Entity<TextInput>) -> Div {
                 .items_center()
                 .h(px(38.))
                 .px(px(10.))
-                .bg(rgb(C_PLASTIC))
+                .bg(rgb(C_RAISED))
                 .border_1()
-                .border_color(rgb(C_BORDER))
-                .rounded(px(7.))
+                .border_color(rgb(C_CONTROL))
+                .rounded(px(8.))
                 .child(input.clone()),
         )
 }
@@ -247,6 +256,51 @@ fn toggle_switch(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
             .border_1()
             .border_color(rgb(C_BORDER)),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn titlebar_button(
+    id: &'static str,
+    glyph: &'static str,
+    hover_bg: u32,
+    area: WindowControlArea,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(46.))
+        .h_full()
+        .text_size(px(12.))
+        .font_weight(FontWeight(500.))
+        .text_color(rgb(C_FG))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .window_control_area(area)
+        .child(glyph)
+}
+
+#[cfg(target_os = "macos")]
+fn traffic_light(
+    id: &'static str,
+    color: u32,
+    symbol: &'static str,
+    symbol_color: u32,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(13.))
+        .rounded_full()
+        .bg(rgb(color))
+        .text_color(rgb(symbol_color))
+        .text_size(px(9.))
+        .font_weight(FontWeight(700.))
+        .cursor_pointer()
+        .child(symbol)
 }
 
 fn protocol_glyph(p: Protocol) -> &'static str {
@@ -1177,6 +1231,7 @@ impl AppView {
         let mut nav = div().flex().flex_col().gap(px(6.));
         for (screen, glyph, label, count) in nav_items {
             let active = current == screen;
+            let hover_bg = if active { C_PRIMARY_WASH } else { C_PLASTIC };
             let mut row = div()
                 .id(SharedString::from(format!("nav-{}", label)))
                 .flex()
@@ -1186,14 +1241,14 @@ impl AppView {
                 .h(px(38.))
                 .px(px(10.))
                 .rounded(px(8.))
-                .bg(rgb(if active { C_RAISED } else { C_SIDEBAR }))
+                .bg(rgb(if active { C_PRIMARY_WASH } else { C_SIDEBAR }))
                 .border_1()
-                .border_color(rgb(if active { C_BORDER } else { C_SIDEBAR }))
+                .border_color(rgb(if active { C_PRIMARY_WASH } else { C_SIDEBAR }))
                 .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
                 .text_size(px(13.))
-                .font_weight(FontWeight(600.))
+                .font_weight(FontWeight(if active { 600. } else { 500. }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(C_RAISED)))
+                .hover(move |s| s.bg(rgb(hover_bg)))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.screen = screen;
                     this.status = None;
@@ -1278,7 +1333,7 @@ impl AppView {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(C_BORDER))
-                    .bg(rgb(C_RAISED))
+                    .bg(rgb(C_SURFACE))
                     .child(
                         div()
                             .flex()
@@ -1325,6 +1380,208 @@ impl AppView {
 
     // ───────────── 渲染：通用部件 ─────────────
 
+    /// 自绘标题栏：Windows 为标题 + 最小化/最大化/关闭，macOS 为左上角红绿灯，均支持拖动。
+    #[allow(unused_variables)]
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(px(40.))
+            .bg(rgb(C_TITLEBAR))
+            .border_b_1()
+            .border_color(rgb(C_BORDER));
+
+        #[cfg(target_os = "windows")]
+        {
+            let drag = div()
+                .id("titlebar-drag")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .pl(px(14.))
+                .window_control_area(WindowControlArea::Drag)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(6.))
+                        .bg(rgb(C_PRIMARY_WASH))
+                        .text_size(px(12.))
+                        .text_color(rgb(C_PRIMARY))
+                        .child("☁"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(rgb(C_FG))
+                        .child("CloudFile"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(C_MUTED))
+                        .child("· 云存储挂载"),
+                );
+            return bar
+                .child(drag)
+                .child(titlebar_button(
+                    "tb-min",
+                    "—",
+                    C_PLASTIC,
+                    WindowControlArea::Min,
+                ))
+                .child(titlebar_button(
+                    "tb-max",
+                    "▢",
+                    C_PLASTIC,
+                    WindowControlArea::Max,
+                ))
+                .child(titlebar_button(
+                    "tb-close",
+                    "✕",
+                    0xfde3e1,
+                    WindowControlArea::Close,
+                ));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let lights = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .child(
+                    traffic_light("tb-close", 0xff5f57, "×", 0x7a0d0d).on_click(cx.listener(
+                        |_: &mut AppView, _: &ClickEvent, window, _| window.remove_window(),
+                    )),
+                )
+                .child(
+                    traffic_light("tb-min", 0xfebc2e, "−", 0x7a4a00).on_click(cx.listener(
+                        |_: &mut AppView, _: &ClickEvent, window, _| window.minimize_window(),
+                    )),
+                )
+                .child(
+                    traffic_light("tb-max", 0x28c840, "+", 0x0b5f1f).on_click(cx.listener(
+                        |_: &mut AppView, _: &ClickEvent, window, _| window.zoom_window(),
+                    )),
+                );
+            let drag = div()
+                .id("titlebar-drag")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(rgb(C_FG))
+                        .child("CloudFile"),
+                );
+            return bar.child(lights).child(drag).child(div().w(px(76.)));
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let drag = div()
+                .id("titlebar-drag")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .pl(px(14.))
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    if event.click_count == 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(rgb(C_FG))
+                        .child("CloudFile"),
+                );
+            let close = div()
+                .id("tb-close")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(46.))
+                .h_full()
+                .text_size(px(12.))
+                .text_color(rgb(C_MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xfde3e1)))
+                .child("✕")
+                .on_click(cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| {
+                    window.remove_window()
+                }));
+            return bar.child(drag).child(close);
+        }
+    }
+
+    /// 所有页面统一的固定高度结构：固定高度页头 + 剩余高度内滚动的内容区。
+    fn page_shell(&self, header: Div, scroll_id: &'static str, body: impl IntoElement) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_none()
+                    .w_full()
+                    .h(px(56.))
+                    .child(header),
+            )
+            .child(
+                div()
+                    .id(scroll_id)
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     fn render_header(&self, title: &str, subtitle: &str, action: Option<AnyElement>) -> Div {
         let mut row = div()
             .flex()
@@ -1332,6 +1589,7 @@ impl AppView {
             .items_center()
             .justify_between()
             .gap(px(12.))
+            .w_full()
             .child(
                 div()
                     .flex()
@@ -1339,8 +1597,9 @@ impl AppView {
                     .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(21.))
                             .font_weight(FontWeight(600.))
+                            .text_color(rgb(C_FG))
                             .child(title.to_string()),
                     )
                     .child(
@@ -1358,29 +1617,29 @@ impl AppView {
 
     fn render_status_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (text, ok) = self.status.clone()?;
-        let (fg, bg, border) = if ok {
-            (C_ACCENT, C_ACCENT_WASH, 0x9fd3c0)
+        let (fg, border) = if ok {
+            (C_ACCENT, C_ACCENT_BORDER)
         } else {
-            (C_DANGER, C_DANGER_WASH, 0xe0a9a3)
+            (C_DANGER, C_DANGER_BORDER)
         };
         Some(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
-                .mt(px(12.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(8.))
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(border))
-                .bg(rgb(bg))
+                .bg(rgb(WHITE))
+                .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(fg)))
                 .child(
                     div()
                         .flex_1()
                         .text_size(px(12.))
-                        .text_color(rgb(fg))
+                        .text_color(rgb(C_FG))
                         .child(text),
                 )
                 .child(
@@ -1388,9 +1647,9 @@ impl AppView {
                         .id("status-dismiss")
                         .px(px(4.))
                         .text_size(px(12.))
-                        .text_color(rgb(fg))
+                        .text_color(rgb(C_MUTED))
                         .cursor_pointer()
-                        .child("关闭 ×")
+                        .child("×")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.status = None;
                             cx.notify();
@@ -1677,27 +1936,12 @@ impl AppView {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(self.render_header(
-                "挂载",
-                &format!("共 {} 个挂载 · {} 个运行中", specs.len(), running_count),
-                Some(action),
-            ))
-            .child(
-                div()
-                    .id("mounts-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(body),
-            )
-            .into_any_element()
+        let header = self.render_header(
+            "挂载",
+            &format!("共 {} 个挂载 · {} 个运行中", specs.len(), running_count),
+            Some(action),
+        );
+        self.page_shell(header, "mounts-scroll", body)
     }
 
     // ───────────── 渲染：云存储页 ─────────────
@@ -1907,27 +2151,12 @@ impl AppView {
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(self.render_header(
-                "云存储",
-                "管理 S3 / SFTP / WebDAV 连接，密钥保存在系统钥匙串",
-                Some(action),
-            ))
-            .child(
-                div()
-                    .id("storages-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(content),
-            )
-            .into_any_element()
+        let header = self.render_header(
+            "云存储",
+            "管理 S3 / SFTP / WebDAV 连接，密钥保存在系统钥匙串",
+            Some(action),
+        );
+        self.page_shell(header, "storages-scroll", content)
     }
 
     // ───────────── 渲染：云存储表单页 ─────────────
@@ -2211,9 +2440,9 @@ impl AppView {
         card = card.child(fields);
         if let Some((msg, ok)) = self.form_status.clone() {
             let (fg, bg, border) = if ok {
-                (C_ACCENT, C_ACCENT_WASH, 0x9fd3c0)
+                (C_ACCENT, C_ACCENT_WASH, C_ACCENT_BORDER)
             } else {
-                (C_DANGER, C_DANGER_WASH, 0xe0a9a3)
+                (C_DANGER, C_DANGER_WASH, C_DANGER_BORDER)
             };
             card = card.child(
                 div()
@@ -2231,43 +2460,32 @@ impl AppView {
         }
         card = card.child(footer);
 
-        div()
+        let header = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .w_full()
+            .child(back)
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(back)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight(600.))
-                                    .child(title),
-                            )
-                            .child(legend("云存储连接", C_MUTED)),
-                    ),
-            )
-            .child(
-                div()
-                    .id("form-scroll")
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(div().flex().flex_col().mt(px(14.)).w(px(760.)).child(card)),
-            )
-            .into_any_element()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(rgb(C_FG))
+                            .child(title),
+                    )
+                    .child(legend("云存储连接", C_MUTED)),
+            );
+        self.page_shell(
+            header,
+            "form-scroll",
+            div().flex().flex_col().w(px(760.)).pt(px(14.)).child(card),
+        )
     }
 
     // ───────────── 渲染：挂载向导 ─────────────
@@ -2342,19 +2560,30 @@ impl AppView {
             _ => self.render_wizard_options(cx),
         };
 
-        div()
+        let header = div()
             .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(self.render_header(
-                title,
-                "选择云存储 → 选择目录 → 设置挂载点",
-                Some(cancel.into_any_element()),
-            ))
-            .child(div().mt(px(12.)).child(stepper))
-            .child(content)
-            .into_any_element()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_size(px(21.))
+                            .font_weight(FontWeight(600.))
+                            .text_color(rgb(C_FG))
+                            .child(title.to_string()),
+                    )
+                    .child(legend("选择云存储 → 选择目录 → 设置挂载点", C_MUTED)),
+            )
+            .child(div().flex_1())
+            .child(stepper)
+            .child(cancel);
+        self.page_shell(header, "wizard-scroll", content)
     }
 
     fn render_wizard_storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2484,15 +2713,7 @@ impl AppView {
                     ),
                 ),
         );
-        div()
-            .id("wiz-scroll-0")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(list)
-            .into_any_element()
+        div().flex().flex_col().child(list).into_any_element()
     }
 
     fn render_wizard_dir(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2558,7 +2779,7 @@ impl AppView {
                     .p(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(rgb(0xe0a9a3))
+                    .border_color(rgb(C_DANGER_BORDER))
                     .bg(rgb(C_DANGER_WASH))
                     .text_size(px(12.))
                     .text_color(rgb(C_DANGER))
@@ -2708,15 +2929,7 @@ impl AppView {
                     ),
             );
 
-        div()
-            .id("wiz-scroll-1")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(div().mt(px(14.)).child(body))
-            .into_any_element()
+        div().flex().flex_col().pt(px(14.)).child(body).into_any_element()
     }
 
 fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2886,10 +3099,10 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                             .items_center()
                             .h(px(38.))
                             .px(px(10.))
-                            .rounded(px(7.))
+                            .rounded(px(8.))
                             .border_1()
-                            .border_color(rgb(C_BORDER))
-                            .bg(rgb(C_PLASTIC))
+                            .border_color(rgb(C_CONTROL))
+                            .bg(rgb(C_RAISED))
                             .child(self.wizard.mac_path.clone()),
                     )
                     .child(
@@ -3025,21 +3238,12 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
             );
 
         div()
-            .id("wiz-scroll-2")
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .mt(px(14.))
-                    .child(summary)
-                    .child(options)
-                    .child(footer),
-            )
+            .pt(px(14.))
+            .child(summary)
+            .child(options)
+            .child(footer)
             .into_any_element()
     }
 
@@ -3326,15 +3530,15 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                         div()
                                             .flex()
                                             .flex_row()
-                                            .items_center()
-                                            .flex_1()
-                                            .h(px(38.))
-                                            .px(px(10.))
-                                            .bg(rgb(C_PLASTIC))
-                                            .border_1()
-                                            .border_color(rgb(C_BORDER))
-                                            .rounded(px(7.))
-                                            .child(self.mac_root_input.clone()),
+                                        .items_center()
+                                        .flex_1()
+                                        .h(px(38.))
+                                        .px(px(10.))
+                                        .bg(rgb(C_RAISED))
+                                        .border_1()
+                                        .border_color(rgb(C_CONTROL))
+                                        .rounded(px(8.))
+                                        .child(self.mac_root_input.clone()),
                                     )
                                     .child(
                                         key("set-mac-root-save", "保存", KeyTone::Plastic, false)
@@ -3455,27 +3659,12 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                     .child("github.com/yh4922/cloudfile"),
             );
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.))
-            .child(self.render_header(
-                "设置",
-                "版本更新、开机自启动与挂载默认值",
-                None,
-            ))
-            .child(
-                div()
-                    .id("settings-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .child(div().mt(px(14.)).child(column)),
-            )
-            .into_any_element()
+        let header = self.render_header("设置", "版本更新、开机自启动与挂载默认值", None);
+        self.page_shell(
+            header,
+            "settings-scroll",
+            div().flex().flex_col().pt(px(14.)).child(column),
+        )
     }
 }
 
@@ -3515,47 +3704,57 @@ impl Render for AppView {
             Screen::StorageForm => self.render_storage_form(cx),
             Screen::MountWizard => self.render_wizard(cx),
         };
-        let status_banner = self.render_status_banner(cx);
+        let toast = self.render_status_banner(cx);
 
         let mut main = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
-            .px(px(24.))
-            .pt(px(18.))
-            .pb(px(12.));
-        if let Some(banner) = status_banner {
-            main = main.child(banner);
+            .w_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .px(px(24.))
+                    .pt(px(12.))
+                    .pb(px(16.))
+                    .child(content),
+            );
+        if let Some(banner) = toast {
+            main = main.child(
+                div()
+                    .absolute()
+                    .right(px(24.))
+                    .bottom(px(18.))
+                    .max_w(px(520.))
+                    .child(banner),
+            );
         }
-        main = main.child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.))
-                .mt(px(2.))
-                .child(content),
-        );
 
         div()
             .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .bg(rgb(C_SURFACE))
             .text_color(rgb(C_FG))
             .text_size(px(13.))
             .font_family(ui_font())
-            .p(px(14.))
+            .child(self.render_titlebar(cx))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.))
-                    .bg(rgb(C_PLASTIC))
-                    .border_1()
-                    .border_color(rgb(C_BORDER))
-                    .rounded(px(20.))
+                    .w_full()
                     .overflow_hidden()
                     .child(self.render_sidebar(cx))
                     .child(main),

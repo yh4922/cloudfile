@@ -934,6 +934,7 @@ dependencies = [
  "directories",
  "gpui",
  "keyring",
+ "raw-window-handle",
  "self-replace",
  "semver",
  "serde",

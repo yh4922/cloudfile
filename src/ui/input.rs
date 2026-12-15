@@ -487,7 +487,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color): (SharedString, _) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(220. / 360., 0.06, 0.46, 0.7))
+            (input.placeholder.clone(), hsla(220. / 360., 0.08, 0.46, 0.72))
         } else if input.masked {
             let count = content.chars().count();
             ("•".repeat(count).into(), style.color)
@@ -556,7 +556,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_x, bounds.top() + px(2.)),
                         size(px(1.5), bounds.bottom() - bounds.top() - px(4.)),
                     ),
-                    rgb(0x2f6bf6),
+                    rgb(0x2563eb),
                 )),
             )
         } else if selected_range.is_empty() {
@@ -567,7 +567,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_x, bounds.top() + px(2.)),
                         size(px(1.5), bounds.bottom() - bounds.top() - px(4.)),
                     ),
-                    rgb(0x2f6bf6),
+                    rgb(0x2563eb),
                 )),
             )
         } else {
@@ -585,7 +585,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x2f6bf633),
+                    rgba(0x2563eb33),
                 )),
                 None,
             )
@@ -660,7 +660,7 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .text_size(px(13.))
-            .text_color(rgb(0x171a21))
+            .text_color(rgb(0x161c28))
             .line_height(px(20.))
             .child(div().w_full().h(px(20.)).child(TextElement { input: cx.entity() }))
     }
