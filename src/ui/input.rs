@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions,
-    div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size,
+    actions, div, fill, hsla, point, prelude::*, px, relative, rgb, rgba, size, App, Bounds,
+    ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -151,7 +151,12 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus_handle);
         self.is_selecting = true;
         if event.modifiers.shift {
@@ -165,7 +170,12 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), cx);
         }
@@ -487,7 +497,10 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color): (SharedString, _) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(220. / 360., 0.08, 0.46, 0.72))
+            (
+                input.placeholder.clone(),
+                hsla(220. / 360., 0.08, 0.46, 0.72),
+            )
         } else if input.masked {
             let count = content.chars().count();
             ("•".repeat(count).into(), style.color)
@@ -662,7 +675,12 @@ impl Render for TextInput {
             .text_size(px(13.))
             .text_color(rgb(0x161c28))
             .line_height(px(20.))
-            .child(div().w_full().h(px(20.)).child(TextElement { input: cx.entity() }))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(20.))
+                    .child(TextElement { input: cx.entity() }),
+            )
     }
 }
 

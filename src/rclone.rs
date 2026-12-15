@@ -1,4 +1,6 @@
 use crate::config::{rclone_conf_path, Connection, ProtocolConfig, Secret};
+use aes::cipher::{KeyIvInit, StreamCipher};
+use base64::Engine;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -15,7 +17,11 @@ pub fn rclone_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let exe_name = if cfg!(windows) { "rclone.exe" } else { "rclone" };
+    let exe_name = if cfg!(windows) {
+        "rclone.exe"
+    } else {
+        "rclone"
+    };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -50,7 +56,9 @@ pub fn rclone_path() -> Option<PathBuf> {
 pub fn rclone_version() -> Option<String> {
     let exe = rclone_path()?;
     let mut cmd = Command::new(exe);
-    cmd.arg("version").stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg("version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     let out = cmd.output().ok()?;
@@ -70,6 +78,32 @@ fn remote_name(id: &str) -> String {
     format!("cf_{clean}")
 }
 
+/// rclone 对密码类配置值要求先做 obscure：AES-256-CTR(随机 16 字节 IV) → URL-safe Base64（无填充）。
+/// 与 `rclone obscure` 完全兼容，解密由 rclone 在内存中完成。
+pub fn obscure(value: &str) -> String {
+    const KEY: [u8; 32] = [
+        0x9c, 0x93, 0x5b, 0x48, 0x73, 0x0a, 0x55, 0x4d, 0x6b, 0xfd, 0x7c, 0x63, 0xc8, 0x86, 0xa9,
+        0x2b, 0xd3, 0x90, 0x19, 0x8e, 0xb8, 0x12, 0x8a, 0xfb, 0xf4, 0xde, 0x16, 0x2b, 0x8b, 0x95,
+        0xf6, 0x38,
+    ];
+    let mut iv = [0u8; 16];
+    if getrandom::fill(&mut iv).is_err() {
+        // 几乎不可能发生；退化为基于时间的 IV
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        iv.copy_from_slice(&now.to_le_bytes());
+    }
+    let mut data = value.as_bytes().to_vec();
+    let mut cipher = ctr::Ctr128BE::<aes::Aes256>::new(&KEY.into(), &iv.into());
+    cipher.apply_keystream(&mut data);
+    let mut out = Vec::with_capacity(16 + data.len());
+    out.extend_from_slice(&iv);
+    out.extend_from_slice(&data);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(out)
+}
+
 /// 通过环境变量把连接配置交给 rclone，密钥不落盘。
 pub fn apply_remote_env(cmd: &mut Command, conn: &Connection, secret: &Secret) {
     let name = remote_name(&conn.id).to_ascii_uppercase();
@@ -87,7 +121,10 @@ pub fn apply_remote_env(cmd: &mut Command, conn: &Connection, secret: &Secret) {
             set("ENDPOINT", c.endpoint.trim());
             let region = c.region.trim();
             set("REGION", if region.is_empty() { "auto" } else { region });
-            set("FORCE_PATH_STYLE", if c.path_style { "true" } else { "false" });
+            set(
+                "FORCE_PATH_STYLE",
+                if c.path_style { "true" } else { "false" },
+            );
         }
         ProtocolConfig::Sftp(c) => {
             set("TYPE", "sftp");
@@ -96,12 +133,14 @@ pub fn apply_remote_env(cmd: &mut Command, conn: &Connection, secret: &Secret) {
             set("PORT", &c.port.to_string());
             if c.auth == crate::config::SftpAuth::KeyFile {
                 set("KEY_FILE", c.key_file.trim());
-                set("KEY_FILE_PASS", &secret.key_passphrase);
+                if !secret.key_passphrase.is_empty() {
+                    set("KEY_FILE_PASS", &obscure(&secret.key_passphrase));
+                }
                 if !secret.password.is_empty() {
-                    set("PASS", &secret.password);
+                    set("PASS", &obscure(&secret.password));
                 }
             } else {
-                set("PASS", &secret.password);
+                set("PASS", &obscure(&secret.password));
             }
         }
         ProtocolConfig::WebDav(c) => {
@@ -109,7 +148,7 @@ pub fn apply_remote_env(cmd: &mut Command, conn: &Connection, secret: &Secret) {
             set("URL", c.url.trim());
             set("VENDOR", "other");
             set("USER", &secret.access_key);
-            set("PASS", &secret.password);
+            set("PASS", &obscure(&secret.password));
         }
     }
 }
@@ -148,7 +187,8 @@ pub fn browse_root_label(conn: &Connection) -> String {
 
 fn command(conn: &Connection, secret: &Secret) -> Result<Command, String> {
     let exe = rclone_path().ok_or_else(|| {
-        "未找到 rclone 引擎。请确认 resources/bin/rclone 已随应用打包，或将其加入 PATH。".to_string()
+        "未找到 rclone 引擎。请确认 resources/bin/rclone 已随应用打包，或将其加入 PATH。"
+            .to_string()
     })?;
     let mut cmd = Command::new(exe);
     apply_remote_env(&mut cmd, conn, secret);

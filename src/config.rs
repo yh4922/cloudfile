@@ -225,7 +225,13 @@ impl Connection {
                 } else {
                     c.remote_path.clone()
                 };
-                format!("{}@{}:{}/{}", c.user, c.host, c.port, path.trim_start_matches('/'))
+                format!(
+                    "{}@{}:{}/{}",
+                    c.user,
+                    c.host,
+                    c.port,
+                    path.trim_start_matches('/')
+                )
             }
             ProtocolConfig::WebDav(c) => {
                 let path = c.remote_path.trim_matches('/');
@@ -324,18 +330,20 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();
         match fs::read_to_string(&path) {
-            Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
-                Ok(cfg) => cfg,
-                Err(err) => {
-                    crate::logbus::push(
-                        "system",
-                        "WARN",
-                        format!("配置文件解析失败，已使用默认配置：{err}"),
-                    );
-                    let _ = fs::rename(&path, path.with_extension("json.bak"));
-                    Self::default()
+            Ok(text) => {
+                match serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}')) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        crate::logbus::push(
+                            "system",
+                            "WARN",
+                            format!("配置文件解析失败，已使用默认配置：{err}"),
+                        );
+                        let _ = fs::rename(&path, path.with_extension("json.bak"));
+                        Self::default()
+                    }
                 }
-            },
+            }
             Err(_) => Self::default(),
         }
     }
@@ -401,7 +409,10 @@ mod tests {
                 region: "auto".into(),
             }),
         );
-        assert_eq!(conn.summary(), "https://s3.example.com · studio-archive/archive");
+        assert_eq!(
+            conn.summary(),
+            "https://s3.example.com · studio-archive/archive"
+        );
     }
 
     #[test]

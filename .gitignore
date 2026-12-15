@@ -7,7 +7,7 @@
 /resources/bin/rclone.exe
 
 # Local test data & packaging
-/test-data
+/test-data*
 /dist
 .rclone-dl
 rclone.zip

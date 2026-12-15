@@ -43,7 +43,13 @@ struct Running {
 }
 
 static RUNNING: OnceLock<Mutex<HashMap<String, Running>>> = OnceLock::new();
+/// 记录最近一次卸载时间，短时间内重新挂载同一配置时等旧进程完全退出。
+static STOPPING: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+fn stopping() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    STOPPING.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 fn running() -> &'static Mutex<HashMap<String, Running>> {
     RUNNING.get_or_init(|| Mutex::new(HashMap::new()))
@@ -70,7 +76,7 @@ pub fn new_id() -> String {
 
 pub fn load_mounts() -> Vec<MountSpec> {
     match fs::read_to_string(mounts_path()) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default(),
         Err(_) => Vec::new(),
     }
 }
@@ -279,7 +285,9 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     let trimmed = input.trim();
     if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
         if let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) {
-            let rest = trimmed.trim_start_matches('~').trim_start_matches(['/', '\\']);
+            let rest = trimmed
+                .trim_start_matches('~')
+                .trim_start_matches(['/', '\\']);
             return home.join(rest);
         }
     }
@@ -287,7 +295,11 @@ pub fn expand_tilde(input: &str) -> PathBuf {
 }
 
 /// 解析最终挂载目标。
-pub fn resolve_target(spec: &MountSpec, conn: &Connection, settings: &Settings) -> Result<String, String> {
+pub fn resolve_target(
+    spec: &MountSpec,
+    conn: &Connection,
+    settings: &Settings,
+) -> Result<String, String> {
     #[cfg(windows)]
     {
         let _ = (conn, settings);
@@ -316,6 +328,23 @@ pub fn resolve_target(spec: &MountSpec, conn: &Connection, settings: &Settings) 
 }
 
 fn log_level(line: &str) -> &'static str {
+    // rclone 默认行格式：2026/12/16 00:23:12 ERROR : message
+    let parts: Vec<&str> = line.splitn(3, ' ').collect();
+    if parts.len() == 3
+        && parts[0].len() == 10
+        && parts[0].chars().all(|c| c.is_ascii_digit() || c == '/')
+        && parts[1].len() == 8
+        && parts[1].chars().all(|c| c.is_ascii_digit() || c == ':')
+    {
+        let rest = parts[2].trim_start();
+        if rest.starts_with("ERROR") || rest.starts_with("FATAL") {
+            return "ERROR";
+        }
+        if rest.starts_with("WARN") {
+            return "WARN";
+        }
+        return "INFO";
+    }
     let upper = line.to_ascii_uppercase();
     if upper.contains("ERROR") || upper.contains("FATAL") || upper.contains("FAILED") {
         "ERROR"
@@ -351,14 +380,29 @@ pub fn mount(
     if is_running(&spec.id) {
         return Err("该挂载已经在运行".into());
     }
+    // 若刚刚卸载，等待旧进程释放挂载点
+    if let Ok(mut map) = stopping().lock() {
+        if let Some(at) = map.remove(&spec.id) {
+            let elapsed = at.elapsed();
+            let settle = Duration::from_millis(700);
+            if elapsed < settle {
+                drop(map);
+                std::thread::sleep(settle - elapsed);
+            }
+        }
+    }
     validate_connection(conn)?;
-    let exe = rclone::rclone_path()
-        .ok_or_else(|| "未找到 rclone 引擎，无法挂载。请确认 resources/bin/rclone 已随应用打包。".to_string())?;
+    let exe = rclone::rclone_path().ok_or_else(|| {
+        "未找到 rclone 引擎，无法挂载。请确认 resources/bin/rclone 已随应用打包。".to_string()
+    })?;
 
     #[cfg(windows)]
     {
         if !winfsp_installed() {
-            return Err("未检测到 WinFsp 驱动。请先安装 WinFsp 2.x（https://winfsp.dev/rel/）后再挂载。".into());
+            return Err(
+                "未检测到 WinFsp 驱动。请先安装 WinFsp 2.x（https://winfsp.dev/rel/）后再挂载。"
+                    .into(),
+            );
         }
     }
 
@@ -377,7 +421,11 @@ pub fn mount(
 
     #[cfg(target_os = "macos")]
     if !fuse_t_installed() {
-        logbus::push(&spec.label, "INFO", "未检测到 FUSE-T，正在下载并请求管理员授权安装…");
+        logbus::push(
+            &spec.label,
+            "INFO",
+            "未检测到 FUSE-T，正在下载并请求管理员授权安装…",
+        );
         install_fuse_t()?;
     }
 
@@ -394,7 +442,7 @@ pub fn mount(
         .arg("--cache-dir")
         .arg(&cache)
         .arg("--log-level")
-        .arg("INFO")
+        .arg("WARNING")
         .arg(format!("--volname=CloudFile-{}", slug(&spec.label)));
     if spec.prefs.read_only {
         cmd.arg("--read-only");
@@ -410,7 +458,9 @@ pub fn mount(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动 rclone 挂载失败：{e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 rclone 挂载失败：{e}"))?;
     let pid = child.id();
     if let Some(out) = child.stdout.take() {
         spawn_reader(out, spec.label.clone());
@@ -425,7 +475,10 @@ pub fn mount(
         let msg = if status.success() {
             "挂载进程已退出".to_string()
         } else {
-            format!("挂载进程启动后立即退出（退出码 {:?}），请查看事件日志", status.code())
+            format!(
+                "挂载进程启动后立即退出（退出码 {:?}），请查看事件日志",
+                status.code()
+            )
         };
         logbus::push(&spec.label, "ERROR", msg.clone());
         return Err(msg);
@@ -481,10 +534,7 @@ fn target_kind(prefs: &MountPrefs) -> &'static str {
 
 /// 卸载指定挂载。
 pub fn unmount(id: &str, label: &str) -> Result<(), String> {
-    let running_info = running()
-        .lock()
-        .ok()
-        .and_then(|mut m| m.remove(id));
+    let running_info = running().lock().ok().and_then(|mut m| m.remove(id));
     let Some(info) = running_info else {
         return Err("该挂载当前没有运行".into());
     };
@@ -517,7 +567,10 @@ pub fn unmount(id: &str, label: &str) -> Result<(), String> {
             .args(["-TERM", &info.pid.to_string()])
             .status();
     }
-    logbus::push(label, "INFO", format!("正在卸载 {}", info.target));
+    logbus::push(label, "INFO", format!("已卸载 {}", info.target));
+    if let Ok(mut map) = stopping().lock() {
+        map.insert(id.to_string(), std::time::Instant::now());
+    }
     Ok(())
 }
 
@@ -555,7 +608,6 @@ pub fn unmount_all() {
         let _ = unmount(&id, "system");
     }
 }
-
 
 #[cfg(test)]
 mod tests {

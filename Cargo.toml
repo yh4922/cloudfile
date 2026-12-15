@@ -28,6 +28,20 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 unicode-segmentation = "1"
 raw-window-handle = "0.6"
+tray-icon = "0.28"
+png = "0.17"
+aes = "0.8"
+ctr = "0.9"
+base64 = "0.22"
+getrandom = "0.3"
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+resvg = "0.45"
+ico = "0.6"
+icns = "0.5"
 
 [profile.release]
 opt-level = 3

@@ -7,9 +7,8 @@ use crate::{autostart, logbus, mounts, rclone, secrets, update};
 #[cfg(not(target_os = "windows"))]
 use gpui::MouseButton;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
-    rgb,
+    div, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, Render, SharedString, Stateful, Window, WindowControlArea,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -64,7 +63,6 @@ enum KeyTone {
     Plastic,
     Run,
     Stop,
-    Seated,
     Outline,
     Ghost,
     DangerGhost,
@@ -76,7 +74,6 @@ fn key_colors(tone: KeyTone) -> (u32, u32, u32, u32) {
         KeyTone::Plastic => (C_RAISED, C_CONTROL, C_FG, C_PLASTIC),
         KeyTone::Run => (C_PRIMARY, C_PRIMARY_DEEP, WHITE, 0x3b76f6),
         KeyTone::Stop => (C_DANGER, C_DANGER_DEEP, WHITE, 0xd6453a),
-        KeyTone::Seated => (C_PRIMARY_WASH, C_PRIMARY, C_PRIMARY, C_PRIMARY_WASH),
         KeyTone::Outline => (C_RAISED, C_PRIMARY, C_PRIMARY, C_PRIMARY_WASH),
         KeyTone::Ghost => (C_RAISED, C_RAISED, C_MUTED, C_PLASTIC),
         KeyTone::DangerGhost => (C_RAISED, C_DANGER_BORDER, C_DANGER, C_DANGER_WASH),
@@ -462,7 +459,12 @@ impl StorageForm {
         }
     }
 
-    fn build_connection(&self, id: String, existing_prefs: Option<MountPrefs>, cx: &App) -> Connection {
+    fn build_connection(
+        &self,
+        id: String,
+        existing_prefs: Option<MountPrefs>,
+        cx: &App,
+    ) -> Connection {
         let val = |e: &Entity<TextInput>| e.read(cx).value().trim().to_string();
         let name = val(&self.name);
         let config = match self.protocol {
@@ -596,6 +598,8 @@ pub struct AppView {
     status: Option<(String, bool)>,
     confirm_delete: Option<String>,
     confirm_remove: Option<String>,
+    native_window: Option<crate::tray::NativeWindow>,
+    tray: Option<crate::tray::TrayHandle>,
 }
 
 impl Focusable for AppView {
@@ -605,7 +609,7 @@ impl Focusable for AppView {
 }
 
 impl AppView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>, native_window: Option<crate::tray::NativeWindow>) -> Self {
         let _ = crate::config::ensure_data_dir();
         let config = AppConfig::load();
         let saved_mounts = mounts::load_mounts();
@@ -667,7 +671,27 @@ impl AppView {
             status: None,
             confirm_delete: None,
             confirm_remove: None,
+            native_window,
+            tray: None,
         };
+
+        // 托盘初始化（等事件循环启动后在主线程创建）与事件轮询
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, cx| this.init_tray(cx));
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let alive = this.update(cx, |this, cx| this.poll_tray(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         // 日志轮询
         cx.spawn(async move |this, cx| loop {
@@ -678,10 +702,8 @@ impl AppView {
                 .update(cx, |this, cx| {
                     let entries = logbus::since(this.last_log_seq);
                     if !entries.is_empty() {
-                        this.last_log_seq = entries
-                            .last()
-                            .map(|e| e.seq)
-                            .unwrap_or(this.last_log_seq);
+                        this.last_log_seq =
+                            entries.last().map(|e| e.seq).unwrap_or(this.last_log_seq);
                         this.logs.extend(entries);
                         if this.logs.len() > 300 {
                             let overflow = this.logs.len() - 300;
@@ -741,6 +763,60 @@ impl AppView {
     fn set_status(&mut self, ok: bool, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.status = Some((msg.into(), ok));
         cx.notify();
+    }
+
+    fn init_tray(&mut self, cx: &mut Context<Self>) {
+        if self.tray.is_some() {
+            return;
+        }
+        let Some(native) = self.native_window else {
+            return;
+        };
+        match crate::tray::TrayHandle::create(native) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.poll_tray(cx);
+            }
+            Err(e) => {
+                logbus::push("system", "WARN", format!("系统托盘初始化失败：{e}"));
+            }
+        }
+    }
+
+    fn poll_tray(&mut self, cx: &mut Context<Self>) {
+        let running = self
+            .mounts
+            .iter()
+            .filter(|m| mounts::is_running(&m.id))
+            .count();
+        let total = self.mounts.len();
+        let engine_ready = self.engine.version.is_some();
+        let mut show = false;
+        let mut quit = false;
+        if let Some(tray) = self.tray.as_mut() {
+            tray.update_status(running, total, engine_ready);
+            for cmd in tray.poll() {
+                match cmd {
+                    crate::tray::TrayCommand::Show => show = true,
+                    crate::tray::TrayCommand::Hide => tray.hide_window(),
+                    crate::tray::TrayCommand::Quit => quit = true,
+                }
+            }
+        }
+        if show {
+            if let Some(tray) = self.tray.as_ref() {
+                tray.show_window();
+            }
+        }
+        if quit {
+            self.request_quit(cx);
+        }
+    }
+
+    fn request_quit(&mut self, cx: &mut Context<Self>) {
+        logbus::push("system", "INFO", "正在退出 CloudFile 并卸载全部挂载");
+        mounts::unmount_all();
+        cx.quit();
     }
 
     fn storage_name(&self, id: &str) -> String {
@@ -831,11 +907,7 @@ impl AppView {
         if self.form_testing {
             return;
         }
-        let id = self
-            .form
-            .id
-            .clone()
-            .unwrap_or_else(|| "new".to_string());
+        let id = self.form.id.clone().unwrap_or_else(|| "new".to_string());
         let conn = self.form.build_connection(id, None, cx);
         if let Err(e) = mounts::validate_connection(&conn) {
             self.form_status = Some((format!("无法测试：{e}"), false));
@@ -1023,9 +1095,15 @@ impl AppView {
         self.wizard.read_only = spec.prefs.read_only;
         self.wizard.cache = spec.prefs.cache_mode;
         self.wizard.drive_type = spec.prefs.drive_type;
-        self.wizard.win_drive = spec.prefs.win_drive.clone();
+        self.wizard.win_drive = spec
+            .prefs
+            .win_drive
+            .clone()
+            .or_else(|| spec.target.as_deref().and_then(mounts::normalize_drive));
         let mac = spec.prefs.mac_path.clone().unwrap_or_default();
-        self.wizard.mac_path.update(cx, |i, cx| i.set_value(&mac, cx));
+        self.wizard
+            .mac_path
+            .update(cx, |i, cx| i.set_value(&mac, cx));
         self.wizard.step = 2;
         self.screen = Screen::MountWizard;
         self.status = None;
@@ -1058,11 +1136,7 @@ impl AppView {
                 Some(mac_path)
             },
         };
-        let id = self
-            .wizard
-            .edit_id
-            .clone()
-            .unwrap_or_else(mounts::new_id);
+        let id = self.wizard.edit_id.clone().unwrap_or_else(mounts::new_id);
         let spec = mounts::MountSpec {
             id: id.clone(),
             storage_id: storage_id.clone(),
@@ -1103,6 +1177,9 @@ impl AppView {
         spawn_bg(
             cx,
             move || {
+                if mounts::is_running(&spec.id) {
+                    let _ = mounts::unmount(&spec.id, &spec.label);
+                }
                 let secret = secrets::load(&conn.id).unwrap_or_default();
                 mounts::mount(&spec, &conn, &secret, &settings)
             },
@@ -1127,6 +1204,9 @@ impl AppView {
     }
 
     fn toggle_mount(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.wizard.busy {
+            return;
+        }
         if mounts::is_running(id) {
             let label = self
                 .mounts
@@ -1136,7 +1216,7 @@ impl AppView {
                 .unwrap_or_default();
             match mounts::unmount(id, &label) {
                 Ok(()) => {
-                    self.status = Some((format!("正在卸载「{label}」"), true));
+                    self.status = Some((format!("已卸载「{label}」"), true));
                 }
                 Err(e) => {
                     self.status = Some((e, false));
@@ -1212,7 +1292,11 @@ impl AppView {
     // ───────────── 渲染：侧栏 ─────────────
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let running = self.mounts.iter().filter(|m| mounts::is_running(&m.id)).count();
+        let running = self
+            .mounts
+            .iter()
+            .filter(|m| mounts::is_running(&m.id))
+            .count();
         let nav_items = [
             (Screen::Mounts, "▣", "挂载", Some(format!("{running}"))),
             (
@@ -1307,7 +1391,7 @@ impl AppView {
                     .gap(px(9.))
                     .px(px(4.))
                     .mb(px(16.))
-                    .child(icon_tile("☁", true))
+                    .child(gpui::img("icons/icon.png").size(px(36.)).rounded(px(9.)))
                     .child(
                         div()
                             .flex()
@@ -1340,16 +1424,13 @@ impl AppView {
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(if self.engine.version.is_some() {
-                                        C_ACCENT
-                                    } else {
-                                        C_DANGER
-                                    })),
-                            )
+                            .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(
+                                if self.engine.version.is_some() {
+                                    C_ACCENT
+                                } else {
+                                    C_DANGER
+                                },
+                            )))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -1407,18 +1488,7 @@ impl AppView {
                 .h_full()
                 .pl(px(14.))
                 .window_control_area(WindowControlArea::Drag)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(20.))
-                        .rounded(px(6.))
-                        .bg(rgb(C_PRIMARY_WASH))
-                        .text_size(px(12.))
-                        .text_color(rgb(C_PRIMARY))
-                        .child("☁"),
-                )
+                .child(gpui::img("icons/icon.png").size(px(20.)).rounded(px(5.)))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -1465,7 +1535,11 @@ impl AppView {
                 .pr(px(8.))
                 .child(
                     traffic_light("tb-close", 0xff5f57, "×", 0x7a0d0d).on_click(cx.listener(
-                        |_: &mut AppView, _: &ClickEvent, window, _| window.remove_window(),
+                        |_: &mut AppView, _: &ClickEvent, window, _| {
+                            if !crate::tray::hide_window_if_tray_active(window) {
+                                window.remove_window();
+                            }
+                        },
                     )),
                 )
                 .child(
@@ -1473,11 +1547,9 @@ impl AppView {
                         |_: &mut AppView, _: &ClickEvent, window, _| window.minimize_window(),
                     )),
                 )
-                .child(
-                    traffic_light("tb-max", 0x28c840, "+", 0x0b5f1f).on_click(cx.listener(
-                        |_: &mut AppView, _: &ClickEvent, window, _| window.zoom_window(),
-                    )),
-                );
+                .child(traffic_light("tb-max", 0x28c840, "+", 0x0b5f1f).on_click(
+                    cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| window.zoom_window()),
+                ));
             let drag = div()
                 .id("titlebar-drag")
                 .flex()
@@ -1530,27 +1602,33 @@ impl AppView {
                         .text_color(rgb(C_FG))
                         .child("CloudFile"),
                 );
-            let close = div()
-                .id("tb-close")
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(46.))
-                .h_full()
-                .text_size(px(12.))
-                .text_color(rgb(C_MUTED))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0xfde3e1)))
-                .child("✕")
-                .on_click(cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| {
-                    window.remove_window()
-                }));
+            let close =
+                div()
+                    .id("tb-close")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(46.))
+                    .h_full()
+                    .text_size(px(12.))
+                    .text_color(rgb(C_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0xfde3e1)))
+                    .child("✕")
+                    .on_click(cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| {
+                        window.remove_window()
+                    }));
             return bar.child(drag).child(close);
         }
     }
 
     /// 所有页面统一的固定高度结构：固定高度页头 + 剩余高度内滚动的内容区。
-    fn page_shell(&self, header: Div, scroll_id: &'static str, body: impl IntoElement) -> AnyElement {
+    fn page_shell(
+        &self,
+        header: Div,
+        scroll_id: &'static str,
+        body: impl IntoElement,
+    ) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -1690,17 +1768,15 @@ impl AppView {
                             .text_color(rgb(C_MUTED))
                             .child("先创建一个云存储连接，再选择它下面的目录挂载到本地。"),
                     )
-                    .child(
-                        div().flex().flex_row().gap(px(8.)).mt(px(4.)).child(
-                            key("empty-go-storages", "去创建云存储", KeyTone::Run, false).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.screen = Screen::Storages;
-                                    this.status = None;
-                                    cx.notify();
-                                }),
-                            ),
+                    .child(div().flex().flex_row().gap(px(8.)).mt(px(4.)).child(
+                        key("empty-go-storages", "去创建云存储", KeyTone::Run, false).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.screen = Screen::Storages;
+                                this.status = None;
+                                cx.notify();
+                            }),
                         ),
-                    ),
+                    )),
             );
         } else {
             for spec in &specs {
@@ -1745,22 +1821,24 @@ impl AppView {
                                 KeyTone::Plastic,
                                 true,
                             )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                let t = mounts::target_of(&open_id).or_else(|| {
-                                    this.mounts
-                                        .iter()
-                                        .find(|m| m.id == open_id)
-                                        .and_then(|m| m.target.clone())
-                                });
-                                match t {
-                                    Some(t) if mounts::is_running(&open_id) => {
-                                        if let Err(e) = mounts::open_target(&t) {
-                                            this.set_status(false, e, cx);
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    let t = mounts::target_of(&open_id).or_else(|| {
+                                        this.mounts
+                                            .iter()
+                                            .find(|m| m.id == open_id)
+                                            .and_then(|m| m.target.clone())
+                                    });
+                                    match t {
+                                        Some(t) if mounts::is_running(&open_id) => {
+                                            if let Err(e) = mounts::open_target(&t) {
+                                                this.set_status(false, e, cx);
+                                            }
                                         }
+                                        _ => this.set_status(false, "该挂载当前未运行", cx),
                                     }
-                                    _ => this.set_status(false, "该挂载当前未运行", cx),
-                                }
-                            })),
+                                },
+                            )),
                         )
                         .child(
                             key(
@@ -1769,9 +1847,11 @@ impl AppView {
                                 KeyTone::DangerGhost,
                                 true,
                             )
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_mount(&toggle_id, cx);
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle_mount(&toggle_id, cx);
+                                },
+                            )),
                         );
                 } else {
                     actions = actions.child(
@@ -1781,9 +1861,11 @@ impl AppView {
                             KeyTone::Outline,
                             true,
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.toggle_mount(&toggle_id, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.toggle_mount(&toggle_id, cx);
+                            },
+                        )),
                     );
                 }
                 actions = actions
@@ -1794,27 +1876,39 @@ impl AppView {
                             KeyTone::Plastic,
                             true,
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_edit_mount(&edit_id, cx);
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                this.open_edit_mount(&edit_id, cx);
+                            },
+                        )),
                     )
                     .child(
                         key(
                             SharedString::from(format!("remove-{}", spec.id)),
-                            if confirming_remove { "确认移除" } else { "移除" },
-                            if confirming_remove { KeyTone::Stop } else { KeyTone::Ghost },
+                            if confirming_remove {
+                                "确认移除"
+                            } else {
+                                "移除"
+                            },
+                            if confirming_remove {
+                                KeyTone::Stop
+                            } else {
+                                KeyTone::Ghost
+                            },
                             true,
                         )
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            if this.confirm_remove.as_deref() == Some(remove_id.as_str()) {
-                                this.confirm_remove = None;
-                                this.remove_mount(&remove_id, cx);
-                            } else {
-                                this.confirm_remove = Some(remove_id.clone());
-                                this.confirm_delete = None;
-                                cx.notify();
-                            }
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
+                                if this.confirm_remove.as_deref() == Some(remove_id.as_str()) {
+                                    this.confirm_remove = None;
+                                    this.remove_mount(&remove_id, cx);
+                                } else {
+                                    this.confirm_remove = Some(remove_id.clone());
+                                    this.confirm_delete = None;
+                                    cx.notify();
+                                }
+                            },
+                        )),
                     );
 
                 let card = div()
@@ -1903,7 +1997,9 @@ impl AppView {
                         .child(mono(e.time.clone(), C_MUTED))
                         .child(
                             div()
-                                .w(px(96.))
+                                .w(px(148.))
+                                .flex_none()
+                                .truncate()
                                 .text_size(px(11.))
                                 .font_family(mono_font())
                                 .text_color(rgb(C_PRIMARY))
@@ -1967,17 +2063,19 @@ impl AppView {
                             .font_weight(FontWeight(600.))
                             .child("还没有云存储"),
                     )
+                    .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                        "添加 S3 兼容存储（固定桶）、SFTP 或 WebDAV 连接，密钥只存系统钥匙串。",
+                    ))
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(C_MUTED))
-                            .child("添加 S3 兼容存储（固定桶）、SFTP 或 WebDAV 连接，密钥只存系统钥匙串。"),
-                    )
-                    .child(
-                        key("empty-new-storage", "＋ 新建云存储", KeyTone::Outline, false)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_new_storage(cx)
-                            })),
+                        key(
+                            "empty-new-storage",
+                            "＋ 新建云存储",
+                            KeyTone::Outline,
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_storage(cx)),
+                        ),
                     ),
             );
         } else {
@@ -2081,9 +2179,11 @@ impl AppView {
                                     KeyTone::Plastic,
                                     true,
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.test_storage(&id_test, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.test_storage(&id_test, cx)
+                                    },
+                                )),
                             )
                             .child(
                                 key(
@@ -2092,9 +2192,11 @@ impl AppView {
                                     KeyTone::Outline,
                                     true,
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.open_mount_from_storage(id_mount.clone(), cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.open_mount_from_storage(id_mount.clone(), cx)
+                                    },
+                                )),
                             )
                             .child(
                                 key(
@@ -2103,28 +2205,40 @@ impl AppView {
                                     KeyTone::Plastic,
                                     true,
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.open_edit_storage(&id_edit, cx)
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        this.open_edit_storage(&id_edit, cx)
+                                    },
+                                )),
                             )
                             .child(div().flex_1())
                             .child(
                                 key(
                                     SharedString::from(format!("st-del-{}", conn.id)),
-                                    if confirming_delete { "确认删除" } else { "删除" },
-                                    if confirming_delete { KeyTone::Stop } else { KeyTone::Ghost },
+                                    if confirming_delete {
+                                        "确认删除"
+                                    } else {
+                                        "删除"
+                                    },
+                                    if confirming_delete {
+                                        KeyTone::Stop
+                                    } else {
+                                        KeyTone::Ghost
+                                    },
                                     true,
                                 )
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    if this.confirm_delete.as_deref() == Some(id_del.as_str()) {
-                                        this.confirm_delete = None;
-                                        this.delete_storage(&id_del, cx)
-                                    } else {
-                                        this.confirm_delete = Some(id_del.clone());
-                                        this.confirm_remove = None;
-                                        cx.notify();
-                                    }
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
+                                        if this.confirm_delete.as_deref() == Some(id_del.as_str()) {
+                                            this.confirm_delete = None;
+                                            this.delete_storage(&id_del, cx)
+                                        } else {
+                                            this.confirm_delete = Some(id_del.clone());
+                                            this.confirm_remove = None;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
                             ),
                     );
                 cards.push(card.into_any_element());
@@ -2143,12 +2257,10 @@ impl AppView {
                 rows.push(row.into_any_element());
             }
             content = content.child(div().flex().flex_col().gap(px(12.)).children(rows));
-            content = content.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(C_MUTED))
-                    .child("云存储只保存连接方式，不绑定挂载点；在“挂载”里随时选择它下面的任意目录。"),
-            );
+            content =
+                content.child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                    "云存储只保存连接方式，不绑定挂载点；在“挂载”里随时选择它下面的任意目录。",
+                ));
         }
 
         let header = self.render_header(
@@ -2173,12 +2285,13 @@ impl AppView {
             format!("编辑云存储 · {name}")
         };
 
-        let back = key("form-back", "← 返回云存储", KeyTone::Plastic, true)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+        let back = key("form-back", "← 返回云存储", KeyTone::Plastic, true).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
                 this.screen = Screen::Storages;
                 this.status = None;
                 cx.notify();
-            }));
+            },
+        ));
 
         let mut proto_row = div().flex().flex_row().gap(px(8.));
         for p in Protocol::ALL {
@@ -2246,17 +2359,21 @@ impl AppView {
                                     .w(px(180.))
                                     .child(
                                         seg("s3-path-on", "开启", self.form.s3_path_style)
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.form.s3_path_style = true;
-                                                cx.notify();
-                                            })),
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.form.s3_path_style = true;
+                                                    cx.notify();
+                                                },
+                                            )),
                                     )
                                     .child(
                                         seg("s3-path-off", "关闭", !self.form.s3_path_style)
-                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.form.s3_path_style = false;
-                                                cx.notify();
-                                            })),
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, _, cx| {
+                                                    this.form.s3_path_style = false;
+                                                    cx.notify();
+                                                },
+                                            )),
                                     ),
                             )
                             .child(
@@ -2299,22 +2416,18 @@ impl AppView {
                                     .flex_row()
                                     .gap(px(6.))
                                     .w(px(220.))
-                                    .child(
-                                        seg("sftp-auth-pw", "密码", !is_key).on_click(cx.listener(
-                                            |this, _: &ClickEvent, _, cx| {
-                                                this.form.sftp_auth = SftpAuth::Password;
-                                                cx.notify();
-                                            },
-                                        )),
-                                    )
-                                    .child(
-                                        seg("sftp-auth-key", "私钥文件", is_key).on_click(
-                                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                this.form.sftp_auth = SftpAuth::KeyFile;
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                                    .child(seg("sftp-auth-pw", "密码", !is_key).on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.form.sftp_auth = SftpAuth::Password;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg("sftp-auth-key", "私钥文件", is_key).on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.form.sftp_auth = SftpAuth::KeyFile;
+                                            cx.notify();
+                                        }),
+                                    )),
                             ),
                     );
                 if is_key {
@@ -2372,7 +2485,12 @@ impl AppView {
                 .border_color(rgb(C_BORDER))
                 .bg(rgb(C_PLASTIC))
                 .child(badge("系统钥匙串", C_ACCENT, true))
-                .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(hint)),
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(C_MUTED))
+                        .child(hint),
+                ),
         );
 
         let mut footer = div()
@@ -2389,7 +2507,11 @@ impl AppView {
             footer = footer.child(
                 key(
                     "form-delete",
-                    if confirming_delete { "确认删除云存储" } else { "删除云存储" },
+                    if confirming_delete {
+                        "确认删除云存储"
+                    } else {
+                        "删除云存储"
+                    },
                     KeyTone::Stop,
                     true,
                 )
@@ -2418,7 +2540,11 @@ impl AppView {
             .child(
                 key(
                     "form-test",
-                    if self.form_testing { "测试中…" } else { "测试连接" },
+                    if self.form_testing {
+                        "测试中…"
+                    } else {
+                        "测试连接"
+                    },
                     KeyTone::Plastic,
                     false,
                 )
@@ -2427,16 +2553,21 @@ impl AppView {
             .child(
                 key(
                     "form-save",
-                    if creating { "保存云存储" } else { "保存修改" },
+                    if creating {
+                        "保存云存储"
+                    } else {
+                        "保存修改"
+                    },
                     KeyTone::Run,
                     false,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_storage(cx))),
             );
 
-        let mut card = panel().p(px(20.)).child(legend("协议类型", C_MUTED)).child(
-            div().mt(px(6.)).child(proto_row),
-        );
+        let mut card = panel()
+            .p(px(20.))
+            .child(legend("协议类型", C_MUTED))
+            .child(div().mt(px(6.)).child(proto_row));
         card = card.child(fields);
         if let Some((msg, ok)) = self.form_status.clone() {
             let (fg, bg, border) = if ok {
@@ -2493,7 +2624,11 @@ impl AppView {
     fn render_wizard(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.wizard.edit_id.is_some();
         let step = self.wizard.step.min(2);
-        let title = if editing { "编辑挂载" } else { "新建挂载" };
+        let title = if editing {
+            "编辑挂载"
+        } else {
+            "新建挂载"
+        };
 
         // 步骤指示
         let steps = [("1", "选择云存储"), ("2", "选择目录"), ("3", "挂载选项")];
@@ -2541,7 +2676,12 @@ impl AppView {
                     }),
             );
             if i < 2 {
-                stepper = stepper.child(div().text_size(px(12.)).text_color(rgb(C_ALUMINUM_DEEP)).child("›"));
+                stepper = stepper.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(C_ALUMINUM_DEEP))
+                        .child("›"),
+                );
             }
         }
 
@@ -2612,9 +2752,7 @@ impl AppView {
                     )
                     .child(
                         key("wiz-go-storage", "＋ 去新建云存储", KeyTone::Run, false).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.open_new_storage(cx)
-                            }),
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_storage(cx)),
                         ),
                     ),
             );
@@ -2632,7 +2770,11 @@ impl AppView {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(rgb(if is_selected { C_PRIMARY } else { C_BORDER }))
-                    .bg(rgb(if is_selected { C_PRIMARY_WASH } else { C_RAISED }))
+                    .bg(rgb(if is_selected {
+                        C_PRIMARY_WASH
+                    } else {
+                        C_RAISED
+                    }))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(C_PLASTIC)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -2672,7 +2814,11 @@ impl AppView {
                     .child(
                         div()
                             .text_size(px(16.))
-                            .text_color(rgb(if is_selected { C_PRIMARY } else { C_ALUMINUM_DEEP }))
+                            .text_color(rgb(if is_selected {
+                                C_PRIMARY
+                            } else {
+                                C_ALUMINUM_DEEP
+                            }))
                             .child(if is_selected {
                                 "●".to_string()
                             } else {
@@ -2843,96 +2989,95 @@ impl AppView {
             }
         }
 
-        let body = panel()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(icon_tile(protocol_glyph(conn.protocol), true))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight(600.))
-                                    .child(root_label),
-                            )
-                            .child(legend("选择要挂载的目录", C_MUTED)),
-                    )
-                    .child(div().flex_1())
-                    .child(up)
-                    .child(
-                        key("wiz-refresh", "刷新", KeyTone::Plastic, true).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| this.load_dirs(cx),
-                        )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .mt(px(10.))
-                    .px(px(12.))
-                    .h(px(36.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(C_BORDER))
-                    .bg(rgb(C_PLASTIC_DEEP))
-                    .child(legend("当前目录", C_MUTED))
-                    .child(mono(path_text.clone(), C_FG)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .mt(px(10.))
-                    .children(list_children),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .mt(px(14.))
-                    .pt(px(12.))
-                    .border_t_1()
-                    .border_color(rgb(C_BORDER))
-                    .child(
-                        key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.wizard.step = 0;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        key(
-                            "wiz-step1-next",
-                            "下一步：挂载选项 →",
-                            KeyTone::Run,
-                            false,
+        let body =
+            panel()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(icon_tile(protocol_glyph(conn.protocol), true))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight(600.))
+                                        .child(root_label),
+                                )
+                                .child(legend("选择要挂载的目录", C_MUTED)),
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.wizard.step = 2;
-                            cx.notify();
-                        })),
-                    ),
-            );
+                        .child(div().flex_1())
+                        .child(up)
+                        .child(key("wiz-refresh", "刷新", KeyTone::Plastic, true).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .mt(px(10.))
+                        .px(px(12.))
+                        .h(px(36.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(C_BORDER))
+                        .bg(rgb(C_PLASTIC_DEEP))
+                        .child(legend("当前目录", C_MUTED))
+                        .child(mono(path_text.clone(), C_FG)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .mt(px(10.))
+                        .children(list_children),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .mt(px(14.))
+                        .pt(px(12.))
+                        .border_t_1()
+                        .border_color(rgb(C_BORDER))
+                        .child(
+                            key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.wizard.step = 0;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            key("wiz-step1-next", "下一步：挂载选项 →", KeyTone::Run, false)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.wizard.step = 2;
+                                    cx.notify();
+                                })),
+                        ),
+                );
 
-        div().flex().flex_col().pt(px(14.)).child(body).into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .pt(px(14.))
+            .child(body)
+            .into_any_element()
     }
 
-fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.wizard.edit_id.is_some();
         let Some(conn) = self
             .wizard
@@ -2947,9 +3092,8 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let label = mounts::make_label(&conn.name, &self.wizard.sub);
 
         // 概要
-        let summary = panel()
-            .bg(rgb(C_PLASTIC))
-            .child(
+        let summary =
+            panel().bg(rgb(C_PLASTIC)).child(
                 div()
                     .flex()
                     .flex_row()
@@ -2967,30 +3111,28 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                     .font_weight(FontWeight(600.))
                                     .child(label.clone()),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(C_MUTED))
-                                    .child(format!(
-                                        "{} · {} › {}",
-                                        conn.name,
-                                        conn.bucket_or_name(),
-                                        if self.wizard.sub.is_empty() {
-                                            "根目录".to_string()
-                                        } else {
-                                            self.wizard.sub.clone()
-                                        }
-                                    )),
-                            ),
+                            .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                                format!(
+                                    "{} · {} › {}",
+                                    conn.name,
+                                    conn.bucket_or_name(),
+                                    if self.wizard.sub.is_empty() {
+                                        "根目录".to_string()
+                                    } else {
+                                        self.wizard.sub.clone()
+                                    }
+                                ),
+                            )),
                     )
                     .child(div().flex_1())
                     .child(badge(conn.protocol.badge(), C_FG, false)),
             );
 
         // 挂载位置
-        let mut options = panel().mt(px(12.)).child(legend("挂载位置", C_MUTED)).child(
-            div().flex().flex_col().gap(px(12.)).mt(px(10.)),
-        );
+        let mut options = panel()
+            .mt(px(12.))
+            .child(legend("挂载位置", C_MUTED))
+            .child(div().flex().flex_col().gap(px(12.)).mt(px(10.)));
 
         #[cfg(windows)]
         {
@@ -3007,10 +3149,12 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                         icon,
                         selected,
                     )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.wizard.drive_type = dt;
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.wizard.drive_type = dt;
+                            cx.notify();
+                        },
+                    )),
                 );
             }
             options = options.child(
@@ -3028,7 +3172,13 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                     ),
             );
 
-            let available = mounts::available_drives();
+            let mut available = mounts::available_drives();
+            // 编辑已挂载的配置时，当前正在使用的盘符也要出现在候选里
+            if let Some(cur) = self.wizard.win_drive.clone() {
+                if !available.contains(&cur) {
+                    available.insert(0, cur);
+                }
+            }
             let chosen = self
                 .wizard
                 .win_drive
@@ -3140,12 +3290,9 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                 .gap(px(6.))
                 .child(legend("缓存模式", C_MUTED))
                 .child(cache_row)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(C_MUTED))
-                        .child("Full：读写都走本地缓存，兼容性最好；Off：不缓存，适合只读或大文件流式访问。"),
-                ),
+                .child(div().text_size(px(11.)).text_color(rgb(C_MUTED)).child(
+                    "Full：读写都走本地缓存，兼容性最好；Off：不缓存，适合只读或大文件流式访问。",
+                )),
         );
 
         // 只读
@@ -3176,14 +3323,12 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                 .child("开启后本地无法写入或删除云端文件"),
                         ),
                 )
-                .child(
-                    toggle_switch("wiz-ro", ro).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.wizard.read_only = !this.wizard.read_only;
-                            cx.notify();
-                        },
-                    )),
-                ),
+                .child(toggle_switch("wiz-ro", ro).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.wizard.read_only = !this.wizard.read_only;
+                        cx.notify();
+                    },
+                ))),
         );
 
         let mut footer = div()
@@ -3197,9 +3342,9 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
             .border_color(rgb(C_BORDER));
         if let Some(id) = self.wizard.edit_id.clone() {
             footer = footer.child(
-                key("wiz-remove", "移除挂载配置", KeyTone::Stop, true).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.remove_mount(&id, cx),
-                )),
+                key("wiz-remove", "移除挂载配置", KeyTone::Stop, true).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_mount(&id, cx)),
+                ),
             );
         }
         footer = footer
@@ -3266,8 +3411,8 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         };
 
         // 1. 在线升级
-        let mut update_card = panel()
-            .child(
+        let mut update_card =
+            panel().child(
                 div()
                     .flex()
                     .flex_row()
@@ -3286,15 +3431,12 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                     .font_weight(FontWeight(600.))
                                     .child("在线升级"),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(C_MUTED))
-                                    .child(format!(
-                                        "当前版本 v{} · 更新来自 GitHub Releases（yh4922/cloudfile）",
-                                        update::CURRENT_VERSION
-                                    )),
-                            ),
+                            .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                                format!(
+                                    "当前版本 v{} · 更新来自 GitHub Releases（yh4922/cloudfile）",
+                                    update::CURRENT_VERSION
+                                ),
+                            )),
                     )
                     .child(badge(update_badge, badge_color, true)),
             );
@@ -3331,7 +3473,11 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut update_actions = div().flex().flex_row().gap(px(8.)).mt(px(12.)).child(
             key(
                 "update-check",
-                if self.update_busy { "请稍候…" } else { "检查更新" },
+                if self.update_busy {
+                    "请稍候…"
+                } else {
+                    "检查更新"
+                },
                 KeyTone::Plastic,
                 false,
             )
@@ -3355,39 +3501,42 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
 
         // 2. 启动
         let autostart_on = self.autostart;
-        let startup_card = panel()
-            .mt(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight(600.))
-                                    .child("开机自启动"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(C_MUTED))
-                                    .child("登录系统后自动启动 CloudFile 并恢复上次的挂载"),
-                            ),
-                    )
-                    .child(badge(
-                        if autostart_on { "已开启" } else { "已关闭" },
-                        if autostart_on { C_ACCENT } else { C_MUTED },
-                        true,
-                    ))
-                    .child(toggle_switch("autostart-toggle", autostart_on).on_click(cx.listener(
+        let startup_card = panel().mt(px(12.)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight(600.))
+                                .child("开机自启动"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(C_MUTED))
+                                .child("登录系统后自动启动 CloudFile 并恢复上次的挂载"),
+                        ),
+                )
+                .child(badge(
+                    if autostart_on {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    },
+                    if autostart_on { C_ACCENT } else { C_MUTED },
+                    true,
+                ))
+                .child(
+                    toggle_switch("autostart-toggle", autostart_on).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
                             let next = !this.autostart;
                             match autostart::set_enabled(next) {
@@ -3406,8 +3555,9 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                             }
                             cx.notify();
                         },
-                    ))),
-            );
+                    )),
+                ),
+        );
 
         // 3. 挂载默认值
         let settings = self.config.settings.clone();
@@ -3488,16 +3638,15 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                             .items_center()
                                             .h(px(34.))
                                             .gap(px(8.))
-                                            .child(
-                                                badge(
-                                                    if ro { "开启" } else { "关闭" },
-                                                    if ro { C_PRIMARY } else { C_MUTED },
-                                                    false,
-                                                ),
-                                            )
+                                            .child(badge(
+                                                if ro { "开启" } else { "关闭" },
+                                                if ro { C_PRIMARY } else { C_MUTED },
+                                                false,
+                                            ))
                                             .child(toggle_switch("set-ro", ro).on_click(
                                                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                    let next = !this.config.settings.default_read_only;
+                                                    let next =
+                                                        !this.config.settings.default_read_only;
                                                     this.config.settings.default_read_only = next;
                                                     let _ = this.config.save();
                                                     cx.notify();
@@ -3530,15 +3679,15 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                         div()
                                             .flex()
                                             .flex_row()
-                                        .items_center()
-                                        .flex_1()
-                                        .h(px(38.))
-                                        .px(px(10.))
-                                        .bg(rgb(C_RAISED))
-                                        .border_1()
-                                        .border_color(rgb(C_CONTROL))
-                                        .rounded(px(8.))
-                                        .child(self.mac_root_input.clone()),
+                                            .items_center()
+                                            .flex_1()
+                                            .h(px(38.))
+                                            .px(px(10.))
+                                            .bg(rgb(C_RAISED))
+                                            .border_1()
+                                            .border_color(rgb(C_CONTROL))
+                                            .rounded(px(8.))
+                                            .child(self.mac_root_input.clone()),
                                     )
                                     .child(
                                         key("set-mac-root-save", "保存", KeyTone::Plastic, false)
@@ -3550,7 +3699,8 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                                         .value()
                                                         .trim()
                                                         .to_string();
-                                                    this.config.settings.mac_root = if v.is_empty() {
+                                                    this.config.settings.mac_root = if v.is_empty()
+                                                    {
                                                         "~/CloudFile".into()
                                                     } else {
                                                         v
@@ -3562,9 +3712,7 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                                                                 true,
                                                             ))
                                                         }
-                                                        Err(e) => {
-                                                            this.status = Some((e, false))
-                                                        }
+                                                        Err(e) => this.status = Some((e, false)),
                                                     }
                                                     cx.notify();
                                                 },
@@ -3621,11 +3769,7 @@ fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
                     .items_center()
                     .gap(px(8.))
                     .child(div().flex_1().text_size(px(13.)).child(label))
-                    .child(badge(
-                        value,
-                        if live { C_ACCENT } else { C_WARN },
-                        live,
-                    )),
+                    .child(badge(value, if live { C_ACCENT } else { C_WARN }, live)),
             );
         }
         let env_card = panel()

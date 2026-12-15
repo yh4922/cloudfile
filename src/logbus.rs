@@ -30,7 +30,12 @@ const MAX_ENTRIES: usize = 500;
 
 /// 追加一条日志。`source` 为连接名或 "system"；`level` 为 INFO / WARN / ERROR。
 pub fn push(source: &str, level: &str, text: impl Into<String>) {
-    push_at(source, level, text, chrono::Local::now().format("%H:%M:%S").to_string());
+    push_at(
+        source,
+        level,
+        text,
+        chrono::Local::now().format("%H:%M:%S").to_string(),
+    );
 }
 
 pub fn push_at(source: &str, level: &str, text: impl Into<String>, time: String) {
@@ -90,7 +95,9 @@ fn sanitize(line: &str) -> String {
     {
         let rest = parts[2].trim_start();
         // 去掉 "INFO  : " / "ERROR : " / "DEBUG : " 级别前缀，保留级别信息
-        for kw in ["INFO  : ", "INFO : ", "ERROR : ", "WARN  : ", "DEBUG : ", "NOTICE: "] {
+        for kw in [
+            "INFO  : ", "INFO : ", "ERROR : ", "WARN  : ", "DEBUG : ", "NOTICE: ",
+        ] {
             if let Some(msg) = rest.strip_prefix(kw) {
                 return msg.trim().to_string();
             }

@@ -84,8 +84,10 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
           cp "target/${{ matrix.target }}/release/cloudfile" "$APP/Contents/MacOS/cloudfile"
           cp resources/bin/rclone "$APP/Contents/Resources/bin/rclone"
+          cp assets/icons/icon.icns "$APP/Contents/Resources/AppIcon.icns"
           chmod +x "$APP/Contents/MacOS/cloudfile" "$APP/Contents/Resources/bin/rclone"
-          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)"/\1/')
+          cat > "$APP/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -97,9 +99,11 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.yh4922.cloudfile</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>${VERSION}</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleExecutable</key>

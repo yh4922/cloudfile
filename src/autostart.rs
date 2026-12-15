@@ -35,15 +35,7 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     if enabled {
         let value = current_exe_quoted()?;
         cmd.args([
-            "add",
-            RUN_KEY,
-            "/v",
-            VALUE_NAME,
-            "/t",
-            "REG_SZ",
-            "/d",
-            &value,
-            "/f",
+            "add", RUN_KEY, "/v", VALUE_NAME, "/t", "REG_SZ", "/d", &value, "/f",
         ]);
     } else {
         cmd.args(["delete", RUN_KEY, "/v", VALUE_NAME, "/f"]);

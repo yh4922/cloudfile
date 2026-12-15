@@ -99,7 +99,12 @@ pub fn check() -> Result<Option<ReleaseInfo>, String> {
         .iter()
         .find(|a| a.name == wanted)
         .or_else(|| release.assets.iter().find(|a| a.name.ends_with(".zip")))
-        .ok_or_else(|| format!("版本 {} 还没有当前平台的安装包（{wanted}）", release.tag_name))?;
+        .ok_or_else(|| {
+            format!(
+                "版本 {} 还没有当前平台的安装包（{wanted}）",
+                release.tag_name
+            )
+        })?;
     Ok(Some(ReleaseInfo {
         tag: release.tag_name.clone(),
         version: tag,
@@ -144,7 +149,11 @@ pub fn download_and_stage(info: &ReleaseInfo) -> Result<String, String> {
 
     let mut archive = zip::ZipArchive::new(Cursor::new(body))
         .map_err(|e| format!("更新包不是有效的 zip：{e}"))?;
-    let exe_bin = if cfg!(windows) { "cloudfile.exe" } else { "cloudfile" };
+    let exe_bin = if cfg!(windows) {
+        "cloudfile.exe"
+    } else {
+        "cloudfile"
+    };
     let staged_dir = dir.join("staged");
     let _ = fs::remove_dir_all(&staged_dir);
     fs::create_dir_all(&staged_dir).map_err(|e| format!("创建暂存目录失败：{e}"))?;
@@ -157,11 +166,15 @@ pub fn download_and_stage(info: &ReleaseInfo) -> Result<String, String> {
         if file.is_dir() {
             continue;
         }
-        let name = file.name().map_err(|e| format!("读取更新包失败：{e}"))?.to_string();
+        let name = file
+            .name()
+            .map_err(|e| format!("读取更新包失败：{e}"))?
+            .to_string();
         let base = name.rsplit('/').next().unwrap_or(&name);
         if base == exe_bin {
             let out_path = staged_dir.join(exe_bin);
-            let mut out = fs::File::create(&out_path).map_err(|e| format!("写入新版本失败：{e}"))?;
+            let mut out =
+                fs::File::create(&out_path).map_err(|e| format!("写入新版本失败：{e}"))?;
             std::io::copy(&mut file, &mut out).map_err(|e| format!("写入新版本失败：{e}"))?;
             staged_path = Some(out_path);
             break;

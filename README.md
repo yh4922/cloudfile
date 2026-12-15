@@ -7,7 +7,20 @@ CloudFile 是一个把云存储挂载为本地驱动器或目录的桌面工具�
   - **S3 兼容存储（固定桶）**：AWS S3、MinIO、Ceph RGW 等
   - **SFTP**：密码或私钥认证
   - **WebDAV**：通用 WebDAV 地址 + 账号密码
-- 所有密码、Access Key、Secret Key、私钥口令只保存在**系统钥匙串**（Windows 凭据管理器 / macOS 钥匙串），以环境变量方式传给 rclone，**不写入任何配置文件**。
+- 所有密码、Access Key、Secret Key、私钥口令只保存在**系统钥匙串**（Windows 凭据管理器 / macOS 钥匙串），以环境变量方式传给 rclone，**不写入任何配置文件**。SFTP / WebDAV 密码按 rclone 要求做 obscure 处理后传入。
+
+## 系统托盘
+
+- 点击窗口关闭按钮（或 Alt+F4 / Cmd+W）时窗口隐藏到系统托盘，程序与所有挂载继续在后台运行。
+- 托盘图标左键单击恢复窗口；右键菜单提供“打开 CloudFile”、当前挂载状态与“退出 CloudFile（并卸载全部挂载）”。
+- 通过开机自启动拉起时带 `--autostart` 参数，启动后直接驻留托盘并恢复上次的挂载，不弹出窗口。
+- 系统托盘使用 `tray-icon`（Windows 通知区域 / macOS 菜单栏 NSStatusItem）。
+
+## 应用图标
+
+- 图标源文件为 `assets/icons/icon.svg`（蓝色圆角底板上的白色云朵与挂载驱动器），由 `cargo run --example gen_icons` 生成多尺寸 PNG、`icon.ico` 与 `icon.icns`。
+- Windows 构建通过 `build.rs` 将 `icon.ico` 嵌入 exe；macOS Release 包把 `icon.icns` 放进 `CloudFile.app/Contents/Resources/AppIcon.icns` 并写入 `Info.plist`。
+- 应用窗口内的标题栏与侧边栏 Logo 直接使用同一图标的 128px PNG。
 
 ## 挂载能力
 
@@ -47,9 +60,21 @@ mkdir -p resources/bin
 cargo build
 cargo test --lib
 cargo run
+
+# 端到端自测（Windows，需要本机已安装 WinFsp）：用 rclone 自带的本地 WebDAV / S3 / SFTP 服务
+# 验证连接测试、目录浏览、实际挂载读写、只读、网络驱动器与卸载
+cargo run --example e2e_smoke
+
+# 重新生成应用图标（会覆盖 assets/icons 下的 PNG / ICO / ICNS）
+cargo run --example gen_icons
 ```
 
 本地调试时可用 `CLOUDFILE_DATA_DIR` 指定独立的数据目录（配置、cache、mounts.json）。
+
+自测覆盖情况：
+
+- `cargo test --lib`：配置序列化、slug、rclone 环境变量注入与 obscure、路径拼接、盘符规范化等单元测试。
+- `examples/e2e_smoke.rs`：本机真实挂载验证，WebDAV 读写 + 只读 + 网络驱动器模式，S3 固定桶前缀浏览，SFTP 密码认证与目录浏览，系统钥匙串读写。
 
 数据目录默认位于系统应用数据目录（Windows `%APPDATA%\CloudFile`，macOS `~/Library/Application Support/CloudFile`）：
 

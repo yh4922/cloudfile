@@ -4,6 +4,7 @@ pub mod logbus;
 pub mod mounts;
 pub mod rclone;
 pub mod secrets;
+pub mod tray;
 pub mod ui;
 pub mod update;
 
