@@ -47,7 +47,8 @@ jobs:
           RCLONE_VERSION=v1.76.1
           mkdir -p resources/bin
           curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-${{ matrix.rclone_os }}.zip" -o rclone.zip
-          unzip -q -o rclone.zip -d .rclone-dl
+          mkdir -p .rclone-dl
+          tar -xf rclone.zip -C .rclone-dl
           SRC=".rclone-dl/rclone-${RCLONE_VERSION}-${{ matrix.rclone_os }}"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "$SRC/rclone.exe" resources/bin/rclone.exe
