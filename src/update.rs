@@ -188,6 +188,29 @@ pub fn download_and_stage(info: &ReleaseInfo) -> Result<String, String> {
     }
     let msg = format!("已下载 v{}，将在退出后替换，下次启动生效", info.version);
     self_replace::self_replace(&staged).map_err(|e| format!("替换程序失败：{e}"))?;
+    // macOS：替换 .app 内的可执行文件会使原 ad-hoc 签名失效，这里重新做一次 ad-hoc 签名
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            let is_in_bundle = exe
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n == "MacOS")
+                .unwrap_or(false);
+            if is_in_bundle {
+                if let Some(bundle) = exe
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                {
+                    let _ = std::process::Command::new("codesign")
+                        .args(["--force", "--deep", "--sign", "-"])
+                        .arg(bundle)
+                        .status();
+                }
+            }
+        }
+    }
     Ok(msg)
 }
 
