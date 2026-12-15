@@ -23,7 +23,7 @@ jobs:
             target: aarch64-apple-darwin
             asset: cloudfile-macos-arm64.zip
             rclone_os: osx-arm64
-          - os: macos-13
+          - os: macos-14
             target: x86_64-apple-darwin
             asset: cloudfile-macos-x64.zip
             rclone_os: osx-amd64
@@ -40,22 +40,28 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Fetch rclone
+      - name: Fetch rclone (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = 'v1.76.1'
+          New-Item -ItemType Directory -Force -Path resources/bin, .rclone-dl | Out-Null
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/$ver/rclone-$ver-${{ matrix.rclone_os }}.zip" -OutFile rclone.zip
+          Expand-Archive -Path rclone.zip -DestinationPath .rclone-dl -Force
+          Copy-Item ".rclone-dl/rclone-$ver-${{ matrix.rclone_os }}/rclone.exe" resources/bin/rclone.exe
+
+      - name: Fetch rclone (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           RCLONE_VERSION=v1.76.1
-          mkdir -p resources/bin
+          mkdir -p resources/bin .rclone-dl
           curl -fsSL "https://downloads.rclone.org/${RCLONE_VERSION}/rclone-${RCLONE_VERSION}-${{ matrix.rclone_os }}.zip" -o rclone.zip
-          mkdir -p .rclone-dl
-          tar -xf rclone.zip -C .rclone-dl
-          SRC=".rclone-dl/rclone-${RCLONE_VERSION}-${{ matrix.rclone_os }}"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "$SRC/rclone.exe" resources/bin/rclone.exe
-          else
-            cp "$SRC/rclone" resources/bin/rclone
-            chmod +x resources/bin/rclone
-          fi
+          unzip -q -o rclone.zip -d .rclone-dl
+          cp ".rclone-dl/rclone-${RCLONE_VERSION}-${{ matrix.rclone_os }}/rclone" resources/bin/rclone
+          chmod +x resources/bin/rclone
 
       - name: Build release
         run: cargo build --release --locked --target ${{ matrix.target }}
