@@ -1,0 +1,22 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Bundled sidecar binaries fetched locally / in CI (not stored in git)
+/resources/bin/rclone
+/resources/bin/rclone.exe
+
+# Local test data & packaging
+/test-data
+/dist
+.rclone-dl
+rclone.zip
+*.pdb
+
+# Design canvas documents (local design workspace, not part of the app)
+/cloudfile-gui.vetd/
+/design-resources/
+
+# OS junk
+.DS_Store
+Thumbs.db
