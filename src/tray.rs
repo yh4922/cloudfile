@@ -230,27 +230,24 @@ mod mac {
         unsafe { sel_registerName(name.as_ptr() as *const c_char) }
     }
 
-    fn msg<T>(_f: T) -> T {
-        unsafe {
-            let ptr: *const () = objc_msgSend as *const ();
-            std::mem::transmute_copy(&ptr)
-        }
+    fn msg_ptr() -> *const () {
+        objc_msgSend as *const ()
     }
 
     pub fn ns_window_of_view(ns_view: *mut c_void) -> *mut c_void {
-        let send: SendPtr = msg(objc_msgSend);
+        let send: SendPtr = unsafe { std::mem::transmute(msg_ptr()) };
         unsafe { send(ns_view, sel(b"window\0")) }
     }
 
     pub fn order_out(ns_window: *mut c_void) {
-        let send: SendVoid = msg(objc_msgSend);
+        let send: SendVoid = unsafe { std::mem::transmute(msg_ptr()) };
         unsafe { send(ns_window, sel(b"orderOut:\0"), std::ptr::null_mut()) }
     }
 
     pub fn show_and_activate(ns_window: *mut c_void) {
-        let send_ptr: SendPtr = msg(objc_msgSend);
-        let send_void: SendVoid = msg(objc_msgSend);
-        let send_bool: SendBool = msg(objc_msgSend);
+        let send_ptr: SendPtr = unsafe { std::mem::transmute(msg_ptr()) };
+        let send_void: SendVoid = unsafe { std::mem::transmute(msg_ptr()) };
+        let send_bool: SendBool = unsafe { std::mem::transmute(msg_ptr()) };
         unsafe {
             let app_class = objc_getClass(b"NSApplication\0".as_ptr() as *const c_char);
             if !app_class.is_null() {
