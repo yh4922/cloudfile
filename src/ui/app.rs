@@ -3280,35 +3280,67 @@ impl AppView {
             Protocol::Sftp => "SFTP",
             Protocol::WebDav => "WebDAV",
         };
-        let path_text = browse_display(&conn, &self.wizard.sub);
+        let normalized = rclone::normalize_sftp_path(&self.wizard.sub);
+        let is_sftp_path = is_sftp || normalized.starts_with('~') || normalized.starts_with('/');
+
+        // 路径面包屑片段
+        let mut crumbs: Vec<(String, bool)> = Vec::new();
+        if is_sftp_path {
+            if normalized == "~" {
+                crumbs.push(("~（主目录）".to_string(), true));
+            } else if normalized == "/" {
+                crumbs.push(("/（服务器根目录）".to_string(), true));
+            } else if let Some(rest) = normalized.strip_prefix("~/") {
+                crumbs.push(("~".to_string(), false));
+                for part in rest.split('/').filter(|s| !s.is_empty()) {
+                    crumbs.push((part.to_string(), false));
+                }
+            } else {
+                crumbs.push(("/".to_string(), false));
+                for part in normalized
+                    .trim_start_matches('/')
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                {
+                    crumbs.push((part.to_string(), false));
+                }
+            }
+        } else {
+            crumbs.push(("/".to_string(), true));
+            for part in normalized.split('/').filter(|s| !s.is_empty()) {
+                crumbs.push((part.to_string(), false));
+            }
+        }
+        if let Some(last) = crumbs.last_mut() {
+            last.1 = true;
+        }
 
         let parent = rclone::browse_parent(&conn, &self.wizard.sub);
-        let up = if let Some(parent_path) = parent.clone() {
-            let cur = rclone::normalize_sftp_path(&self.wizard.sub);
-            let label = if is_sftp && cur == "~" {
+        let up = if let Some(parent_path) = parent {
+            let label = if is_sftp && normalized == "~" {
                 "↑ 服务器根目录"
             } else {
                 "↑ 上一层"
             };
-            key("wiz-up", label, KeyTone::Plastic, true).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            key("wiz-up", label, KeyTone::Plastic, true)
+                .h(px(32.))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.wizard.sub = parent_path.clone();
                     this.load_dirs(cx);
-                },
-            ))
+                }))
         } else {
-            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true)
+            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true).h(px(32.))
         };
         let home_button = if is_sftp {
             Some(
-                key("wiz-home", "主目录", KeyTone::Plastic, true).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
+                key("wiz-home", "⌂ 主目录", KeyTone::Plastic, true)
+                    .h(px(32.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if rclone::normalize_sftp_path(&this.wizard.sub) != "~" {
                             this.wizard.sub = "~".to_string();
                             this.load_dirs(cx);
                         }
-                    },
-                )),
+                    })),
             )
         } else {
             None
@@ -3331,15 +3363,97 @@ impl AppView {
             ("没有匹配的文件夹".to_string(), C_DANGER)
         };
 
+        // 顶部存储信息 + 操作按钮
+        let mut head_actions = div().flex().flex_row().items_center().gap(px(8.));
+        if let Some(home) = home_button {
+            head_actions = head_actions.child(home);
+        }
+        head_actions = head_actions.child(up).child(
+            key("wiz-refresh", "刷新", KeyTone::Plastic, true)
+                .h(px(32.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx))),
+        );
+        let head = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .flex_none()
+            .child(icon_tile(protocol_glyph(conn.protocol), true))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight(600.))
+                            .child(root_label),
+                    )
+                    .child(legend("选择要挂载的目录", C_MUTED)),
+            )
+            .child(head_actions);
+
+        // 当前路径条
+        let mut crumb_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .min_w(px(0.));
+        for (i, (name, last)) in crumbs.iter().enumerate() {
+            if i > 0 {
+                crumb_row = crumb_row.child(mono("›", C_ALUMINUM_DEEP));
+            }
+            crumb_row = crumb_row.child(
+                div()
+                    .text_size(px(13.))
+                    .font_family(mono_font())
+                    .font_weight(if *last {
+                        FontWeight(600.)
+                    } else {
+                        FontWeight(400.)
+                    })
+                    .text_color(rgb(if *last { C_PRIMARY } else { C_MUTED }))
+                    .child(name.clone()),
+            );
+        }
+        let path_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .flex_none()
+            .h(px(44.))
+            .mt(px(16.))
+            .px(px(14.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(C_BORDER))
+            .bg(rgb(C_PLASTIC))
+            .child(badge(protocol_tag, C_PRIMARY, false))
+            .child(crumb_row)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(C_MUTED))
+                    .child(format!("{} 个文件夹", visible.len())),
+            );
+
+        // 搜索框（带放大镜）与隐藏文件夹开关
         let jump_box = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.))
-            .w(px(300.))
-            .h(px(36.))
-            .px(px(10.))
-            .rounded(px(8.))
+            .gap(px(8.))
+            .w(px(320.))
+            .h(px(40.))
+            .px(px(12.))
+            .rounded(px(12.))
             .border_1()
             .border_color(rgb(if query.is_empty() {
                 C_CONTROL
@@ -3349,7 +3463,6 @@ impl AppView {
             .bg(rgb(C_RAISED))
             .child(mono("⌕", C_MUTED))
             .child(self.dir_jump.clone());
-
         let hidden_toggle = toggle_switch("wiz-show-hidden", self.show_hidden_dirs).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.show_hidden_dirs = !this.show_hidden_dirs;
@@ -3365,13 +3478,13 @@ impl AppView {
                 cx.notify();
             }),
         );
-
         let toolbar = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
-            .mt(px(10.))
+            .gap(px(12.))
+            .flex_none()
+            .mt(px(16.))
             .child(jump_box)
             .child(
                 div()
@@ -3386,7 +3499,12 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .child(legend("显示隐藏文件夹", C_MUTED))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_MUTED))
+                            .child("显示隐藏文件夹"),
+                    )
                     .child(if hidden_count > 0 {
                         badge(format!("{hidden_count} 个"), C_MUTED, false)
                     } else {
@@ -3395,17 +3513,43 @@ impl AppView {
                     .child(hidden_toggle),
             );
 
-        let list_area: AnyElement = if self.wizard.dirs_loading {
+        let list_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .h(px(36.))
+            .px(px(16.))
+            .border_b_1()
+            .border_color(rgb(C_BORDER))
+            .bg(rgb(C_PLASTIC))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(rgb(C_MUTED))
+                    .child("文件夹名称"),
+            )
+            .child(
+                div()
+                    .w(px(96.))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight(600.))
+                    .text_color(rgb(C_MUTED))
+                    .child("操作提示"),
+            );
+
+        let list_inner: AnyElement = if self.wizard.dirs_loading {
             div()
                 .flex()
                 .flex_1()
                 .min_h(px(0.))
                 .items_center()
                 .justify_center()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(C_BORDER))
-                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child("正在读取目录…")
@@ -3415,8 +3559,9 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .p(px(12.))
-                .rounded(px(8.))
+                .m(px(16.))
+                .p(px(14.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(C_DANGER_BORDER))
                 .bg(rgb(C_DANGER_WASH))
@@ -3434,10 +3579,6 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(C_BORDER))
-                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child("此目录下没有子文件夹")
@@ -3452,10 +3593,6 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(C_BORDER))
-                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child(format!("此目录下有 {hidden_count} 个隐藏文件夹"))
@@ -3476,11 +3613,14 @@ impl AppView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .h(px(38.))
-                    .px(px(12.))
+                    .gap(px(12.))
+                    .h(px(46.))
+                    .flex_none()
+                    .px(px(16.))
                     .bg(rgb(if is_selected {
                         C_PRIMARY_WASH
+                    } else if idx % 2 == 1 {
+                        C_PLASTIC
                     } else {
                         C_RAISED
                     }))
@@ -3489,7 +3629,7 @@ impl AppView {
                         s.bg(rgb(if is_selected {
                             C_PRIMARY_WASH
                         } else {
-                            C_PLASTIC
+                            C_PLASTIC_DEEP
                         }))
                     })
                     .on_mouse_down(
@@ -3507,35 +3647,47 @@ impl AppView {
                             }
                         }),
                     )
+                    .child(mono(
+                        if is_selected { "▰" } else { "▹" },
+                        if is_selected {
+                            C_PRIMARY
+                        } else {
+                            C_ALUMINUM_DEEP
+                        },
+                    ))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight(if is_selected { 600. } else { 500. }))
+                            .text_color(rgb(if is_selected {
+                                C_PRIMARY
+                            } else if is_hidden {
+                                C_MUTED
+                            } else {
+                                C_FG
+                            }))
+                            .child(dir.clone()),
+                    );
+                if is_selected {
+                    row = row.child(badge("已选", C_PRIMARY, true));
+                } else if is_hidden {
+                    row = row.child(badge("隐藏", C_MUTED, false));
+                } else {
+                    row = row.child(
+                        div()
+                            .w(px(96.))
                             .flex()
                             .flex_row()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(mono(
-                                "▸",
-                                if is_selected {
-                                    C_PRIMARY
-                                } else {
-                                    C_ALUMINUM_DEEP
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight(if is_selected { 600. } else { 500. }))
-                                    .text_color(rgb(if is_hidden { C_MUTED } else { C_FG }))
-                                    .child(dir.clone()),
-                            ),
-                    )
-                    .child(if is_selected {
-                        badge("已选", C_PRIMARY, true)
-                    } else if is_hidden {
-                        badge("隐藏", C_MUTED, false)
-                    } else {
-                        div()
-                    });
+                            .justify_end()
+                            .text_size(px(11.))
+                            .font_family(mono_font())
+                            .text_color(rgb(C_MUTED))
+                            .child("双击进入"),
+                    );
+                }
                 if !is_last {
                     row = row.border_b_1().border_color(rgb(C_BORDER));
                 }
@@ -3548,7 +3700,6 @@ impl AppView {
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .bg(rgb(C_RAISED))
                 .overflow_y_scroll()
                 .track_scroll(&self.dir_scroll)
                 .children(rows);
@@ -3558,150 +3709,121 @@ impl AppView {
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(C_BORDER))
-                .bg(rgb(C_RAISED))
-                .overflow_hidden()
                 .child(self.with_scrollbar("wiz-dir-list", self.dir_scroll.clone(), list, cx))
                 .into_any_element()
         };
 
-        let footer_info: AnyElement = if let Some(full) = selected_full.clone() {
+        let list_area = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .mt(px(16.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(C_BORDER))
+            .bg(rgb(C_RAISED))
+            .overflow_hidden()
+            .child(list_header)
+            .child(list_inner);
+
+        // 底部：上一步 / 已选路径胶囊 / 下一步
+        let selected_chip: AnyElement = if let Some(full) = selected_full.clone() {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.))
-                .child(legend("已选", C_MUTED))
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(12.))
+                .rounded(px(10.))
+                .bg(rgb(C_PRIMARY_WASH))
                 .child(
                     div()
-                        .max_w(px(420.))
+                        .text_size(px(11.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(rgb(C_MUTED))
+                        .child("已选目录"),
+                )
+                .child(mono("▹", C_PRIMARY))
+                .child(
+                    div()
+                        .max_w(px(320.))
                         .truncate()
                         .font_family(mono_font())
-                        .text_size(px(12.))
+                        .text_size(px(13.))
+                        .font_weight(FontWeight(600.))
                         .text_color(rgb(C_PRIMARY))
                         .child(browse_display(&conn, &full)),
                 )
                 .into_any_element()
         } else {
-            legend("单击选中，双击进入", C_MUTED).into_any_element()
+            div().into_any_element()
         };
 
-        let body =
-            panel()
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.))
-                        .child(icon_tile(protocol_glyph(conn.protocol), true))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight(600.))
-                                        .child(root_label),
-                                )
-                                .child(legend("选择要挂载的目录", C_MUTED)),
-                        )
-                        .child(div().flex_1())
-                        .children(home_button)
-                        .child(up)
-                        .child(key("wiz-refresh", "刷新", KeyTone::Plastic, true).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx)),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.))
-                        .mt(px(10.))
-                        .px(px(12.))
-                        .h(px(36.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(C_BORDER))
-                        .bg(rgb(C_PLASTIC_DEEP))
-                        .child(badge(protocol_tag, C_PRIMARY, false))
-                        .child(mono(path_text.clone(), C_FG))
-                        .child(div().flex_1())
-                        .child(legend(
-                            format!(
-                                "{} 个文件夹{}",
-                                visible.len(),
-                                if hidden_count > 0 && self.show_hidden_dirs {
-                                    format!("（含 {hidden_count} 个隐藏）")
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                            C_MUTED,
-                        )),
-                )
-                .child(toolbar)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .mt(px(10.))
-                        .child(list_area),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .mt(px(12.))
-                        .pt(px(10.))
-                        .border_t_1()
-                        .border_color(rgb(C_BORDER))
-                        .child(
-                            key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    this.wizard.step = 0;
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(footer_info)
-                        .child(div().flex_1())
-                        .child(
-                            key("wiz-step1-next", "下一步：挂载选项 →", KeyTone::Run, false)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                    if let Some(sel) = this.wizard.selected_dir.clone() {
-                                        let Some(conn) = this
-                                            .wizard
-                                            .storage_id
-                                            .as_ref()
-                                            .and_then(|id| this.config.connection(id))
-                                            .cloned()
-                                        else {
-                                            this.set_status(false, "所选云存储不存在", cx);
-                                            return;
-                                        };
-                                        this.wizard.sub =
-                                            rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
-                                        this.wizard.selected_dir = None;
-                                    }
-                                    this.wizard.step = 2;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-        body.into_any_element()
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.))
+            .flex_none()
+            .mt(px(16.))
+            .pt(px(14.))
+            .border_t_1()
+            .border_color(rgb(C_BORDER))
+            .child(
+                key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false)
+                    .h(px(38.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.wizard.step = 0;
+                        cx.notify();
+                    })),
+            )
+            .child(selected_chip)
+            .child(div().flex_1())
+            .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                if selected_dir.is_some() {
+                    "点下一步挂载已选文件夹，或双击进入"
+                } else {
+                    "单击选中，双击进入文件夹"
+                },
+            ))
+            .child(
+                key("wiz-step1-next", "下一步：挂载选项 →", KeyTone::Run, false)
+                    .h(px(38.))
+                    .min_w(px(168.))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(sel) = this.wizard.selected_dir.clone() {
+                            let Some(conn) = this
+                                .wizard
+                                .storage_id
+                                .as_ref()
+                                .and_then(|id| this.config.connection(id))
+                                .cloned()
+                            else {
+                                this.set_status(false, "所选云存储不存在", cx);
+                                return;
+                            };
+                            this.wizard.sub =
+                                rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
+                            this.wizard.selected_dir = None;
+                        }
+                        this.wizard.step = 2;
+                        cx.notify();
+                    })),
+            );
+
+        panel()
+            .flex_1()
+            .min_h(px(0.))
+            .p(px(20.))
+            .child(head)
+            .child(path_bar)
+            .child(toolbar)
+            .child(list_area)
+            .child(footer)
+            .into_any_element()
     }
 
     fn render_wizard_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
