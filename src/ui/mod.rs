@@ -1,4 +1,5 @@
 mod app;
+mod icon_data;
 mod input;
 
 pub use app::AppView;
@@ -13,6 +14,13 @@ struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(rest) = path.strip_prefix("lucide/") {
+            if let Some(name) = rest.strip_suffix(".svg") {
+                if let Some(data) = icon_data::load(name) {
+                    return Ok(Some(Cow::Borrowed(data)));
+                }
+            }
+        }
         Ok(match path {
             "icons/icon.png" => Some(Cow::Borrowed(
                 include_bytes!("../../assets/icons/icon-128.png").as_slice(),
@@ -106,7 +114,7 @@ pub fn run(start_hidden: bool) {
                     x: px(60.),
                     y: px(20.),
                 },
-                size: size(px(1160.), px(760.)),
+                size: size(px(1240.), px(840.)),
             };
             let window_handle = cx
                 .open_window(
@@ -117,7 +125,7 @@ pub fn run(start_hidden: bool) {
                             appears_transparent: true,
                             traffic_light_position: None,
                         }),
-                        window_min_size: Some(size(px(1040.), px(680.))),
+                        window_min_size: Some(size(px(1080.), px(760.))),
                         ..Default::default()
                     },
                     |window, cx| {

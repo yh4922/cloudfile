@@ -5,10 +5,10 @@ use crate::config::{
 use crate::ui::input::TextInput;
 use crate::{autostart, logbus, mounts, rclone, secrets, update};
 use gpui::{
-    div, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, Div, Entity,
-    FocusHandle, Focusable, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Render, ScrollHandle, SharedString, Stateful, Subscription, Window,
-    WindowControlArea,
+    div, point, prelude::*, px, rgb, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
+    FocusHandle, Focusable, FontFallbacks, FontWeight, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Render, ScrollHandle, SharedString, Stateful, Subscription,
+    Window, WindowControlArea,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -42,12 +42,39 @@ const C_WARN: u32 = 0x9a6700;
 const C_TITLEBAR: u32 = 0xffffff;
 const WHITE: u32 = 0xffffff;
 
-fn ui_font() -> &'static str {
-    if cfg!(windows) {
-        "Microsoft YaHei"
+fn app_font() -> gpui::Font {
+    let (primary, fallbacks) = if cfg!(windows) {
+        (
+            "Segoe UI",
+            vec![
+                "Microsoft YaHei UI".to_string(),
+                "Microsoft YaHei".to_string(),
+                "Segoe UI Emoji".to_string(),
+            ],
+        )
     } else {
-        "PingFang SC"
+        (
+            "Helvetica Neue",
+            vec![
+                "PingFang SC".to_string(),
+                "Hiragino Sans GB".to_string(),
+                "Apple Color Emoji".to_string(),
+            ],
+        )
+    };
+    gpui::Font {
+        fallbacks: Some(FontFallbacks::from_fonts(fallbacks)),
+        ..gpui::font(primary)
     }
+}
+
+/// 统一的矢量图标（lucide，24x24 线性图标，颜色由 text_color 着色）。
+fn icon_svg(name: &'static str, size: f32, color: u32) -> gpui::Svg {
+    svg()
+        .path(SharedString::from(format!("lucide/{name}.svg")))
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(color))
 }
 
 fn mono_font() -> &'static str {
@@ -80,13 +107,7 @@ fn key_colors(tone: KeyTone) -> (u32, u32, u32, u32) {
     }
 }
 
-fn key(
-    id: impl Into<SharedString>,
-    label: impl Into<String>,
-    tone: KeyTone,
-    small: bool,
-) -> Stateful<Div> {
-    let label: SharedString = label.into().into();
+fn key_base(id: impl Into<SharedString>, tone: KeyTone, small: bool) -> Stateful<Div> {
     let (bg, border, fg, hover) = key_colors(tone);
     div()
         .id(id.into())
@@ -94,7 +115,7 @@ fn key(
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(5.))
+        .gap(px(6.))
         .h(px(if small { 30. } else { 36. }))
         .px(px(if small { 10. } else { 14. }))
         .rounded(px(if small { 6. } else { 8. }))
@@ -103,10 +124,57 @@ fn key(
         .border_color(rgb(border))
         .text_color(rgb(fg))
         .text_size(px(if small { 12. } else { 13. }))
+        .font_family(if cfg!(windows) {
+            "Segoe UI"
+        } else {
+            "Helvetica Neue"
+        })
         .font_weight(FontWeight(600.))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
+}
+
+fn key(
+    id: impl Into<SharedString>,
+    label: impl Into<String>,
+    tone: KeyTone,
+    small: bool,
+) -> Stateful<Div> {
+    let label: SharedString = label.into().into();
+    let el = key_base(id, tone, small);
+    if label.is_empty() {
+        el
+    } else {
+        el.child(label)
+    }
+}
+
+fn key_icon(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<String>,
+    tone: KeyTone,
+    small: bool,
+) -> Stateful<Div> {
+    let fg = key_colors(tone).2;
+    let label: SharedString = label.into().into();
+    key_base(id, tone, small)
+        .child(icon_svg(icon, if small { 14. } else { 15. }, fg))
         .child(label)
+}
+
+fn key_icon_right(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<String>,
+    tone: KeyTone,
+    small: bool,
+) -> Stateful<Div> {
+    let fg = key_colors(tone).2;
+    let label: SharedString = label.into().into();
+    key_base(id, tone, small)
+        .child(label)
+        .child(icon_svg(icon, if small { 14. } else { 15. }, fg))
 }
 
 fn seg(id: impl Into<SharedString>, label: impl Into<String>, selected: bool) -> Stateful<Div> {
@@ -130,6 +198,18 @@ fn seg(id: impl Into<SharedString>, label: impl Into<String>, selected: bool) ->
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(if selected { C_PRIMARY_WASH } else { C_PLASTIC })))
         .child(label)
+}
+
+fn seg_icon(
+    id: impl Into<SharedString>,
+    icon: &'static str,
+    label: impl Into<String>,
+    selected: bool,
+) -> Stateful<Div> {
+    let fg = if selected { C_PRIMARY } else { C_MUTED };
+    seg(id, "", selected)
+        .child(icon_svg(icon, 15., fg))
+        .child(label.into())
 }
 
 fn legend(text: impl Into<String>, color: u32) -> Div {
@@ -187,20 +267,22 @@ fn panel() -> Div {
         .p(px(16.))
 }
 
-fn icon_tile(glyph: &str, active: bool) -> Div {
+fn icon_tile(icon: &'static str, active: bool) -> Div {
     div()
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .size(px(34.))
-        .rounded(px(9.))
+        .size(px(36.))
+        .rounded(px(10.))
         .border_1()
         .border_color(rgb(if active { 0xc7d8fb } else { C_BORDER }))
         .bg(rgb(if active { C_PRIMARY_WASH } else { C_PLASTIC }))
-        .text_color(rgb(if active { C_PRIMARY } else { C_MUTED }))
-        .text_size(px(16.))
-        .child(glyph.to_string())
+        .child(icon_svg(
+            icon,
+            18.,
+            if active { C_PRIMARY } else { C_MUTED },
+        ))
 }
 
 fn labeled(label: &str, input: &Entity<TextInput>) -> Div {
@@ -258,7 +340,7 @@ fn toggle_switch(id: impl Into<SharedString>, on: bool) -> Stateful<Div> {
 #[cfg(target_os = "windows")]
 fn titlebar_button(
     id: &'static str,
-    glyph: &'static str,
+    icon: &'static str,
     hover_bg: u32,
     area: WindowControlArea,
 ) -> Stateful<Div> {
@@ -269,20 +351,18 @@ fn titlebar_button(
         .justify_center()
         .w(px(46.))
         .h_full()
-        .text_size(px(12.))
-        .font_weight(FontWeight(500.))
         .text_color(rgb(C_FG))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover_bg)))
         .window_control_area(area)
-        .child(glyph)
+        .child(icon_svg(icon, 14., C_FG))
 }
 
 #[cfg(target_os = "macos")]
 fn traffic_light(
     id: &'static str,
     color: u32,
-    symbol: &'static str,
+    icon: &'static str,
     symbol_color: u32,
 ) -> Stateful<Div> {
     div()
@@ -293,18 +373,15 @@ fn traffic_light(
         .size(px(13.))
         .rounded_full()
         .bg(rgb(color))
-        .text_color(rgb(symbol_color))
-        .text_size(px(9.))
-        .font_weight(FontWeight(700.))
         .cursor_pointer()
-        .child(symbol)
+        .child(icon_svg(icon, 8., symbol_color))
 }
 
-fn protocol_glyph(p: Protocol) -> &'static str {
+fn protocol_icon(p: Protocol) -> &'static str {
     match p {
-        Protocol::S3 => "▤",
-        Protocol::Sftp => "▣",
-        Protocol::WebDav => "◍",
+        Protocol::S3 => "database",
+        Protocol::Sftp => "server",
+        Protocol::WebDav => "globe",
     }
 }
 
@@ -1406,14 +1483,19 @@ impl AppView {
             .filter(|m| mounts::is_running(&m.id))
             .count();
         let nav_items = [
-            (Screen::Mounts, "▣", "挂载", Some(format!("{running}"))),
+            (
+                Screen::Mounts,
+                "hard-drive",
+                "挂载",
+                Some(format!("{running}")),
+            ),
             (
                 Screen::Storages,
-                "▤",
+                "database",
                 "云存储",
                 Some(format!("{}", self.config.connections.len())),
             ),
-            (Screen::Settings, "⚙", "设置", None),
+            (Screen::Settings, "settings", "设置", None),
         ];
         let current = match self.screen {
             Screen::Mounts | Screen::MountWizard => Screen::Mounts,
@@ -1421,7 +1503,7 @@ impl AppView {
             Screen::Settings => Screen::Settings,
         };
         let mut nav = div().flex().flex_col().gap(px(6.));
-        for (screen, glyph, label, count) in nav_items {
+        for (screen, icon, label, count) in nav_items {
             let active = current == screen;
             let hover_bg = if active { C_PRIMARY_WASH } else { C_PLASTIC };
             let mut row = div()
@@ -1429,10 +1511,10 @@ impl AppView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(9.))
                 .h(px(38.))
                 .px(px(10.))
-                .rounded(px(8.))
+                .rounded(px(9.))
                 .bg(rgb(if active { C_PRIMARY_WASH } else { C_SIDEBAR }))
                 .border_1()
                 .border_color(rgb(if active { C_PRIMARY_WASH } else { C_SIDEBAR }))
@@ -1446,7 +1528,11 @@ impl AppView {
                     this.status = None;
                     cx.notify();
                 }))
-                .child(div().w(px(18.)).text_size(px(14.)).child(glyph.to_string()))
+                .child(icon_svg(
+                    icon,
+                    17.,
+                    if active { C_PRIMARY } else { C_MUTED },
+                ))
                 .child(div().flex_1().child(label.to_string()));
             if let Some(c) = count {
                 row = row.child(
@@ -1614,19 +1700,19 @@ impl AppView {
                 .child(drag)
                 .child(titlebar_button(
                     "tb-min",
-                    "—",
+                    "minus",
                     C_PLASTIC,
                     WindowControlArea::Min,
                 ))
                 .child(titlebar_button(
                     "tb-max",
-                    "▢",
+                    "square",
                     C_PLASTIC,
                     WindowControlArea::Max,
                 ))
                 .child(titlebar_button(
                     "tb-close",
-                    "✕",
+                    "x",
                     0xfde3e1,
                     WindowControlArea::Close,
                 ));
@@ -1634,30 +1720,31 @@ impl AppView {
 
         #[cfg(target_os = "macos")]
         {
-            let lights = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .pl(px(14.))
-                .pr(px(8.))
-                .child(
-                    traffic_light("tb-close", 0xff5f57, "×", 0x7a0d0d).on_click(cx.listener(
-                        |_: &mut AppView, _: &ClickEvent, window, _| {
+            let lights =
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .child(traffic_light("tb-close", 0xff5f57, "x", 0x7a0d0d).on_click(
+                        cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| {
                             if !crate::tray::hide_window_if_tray_active(window) {
                                 window.remove_window();
                             }
-                        },
-                    )),
-                )
-                .child(
-                    traffic_light("tb-min", 0xfebc2e, "−", 0x7a4a00).on_click(cx.listener(
-                        |_: &mut AppView, _: &ClickEvent, window, _| window.minimize_window(),
-                    )),
-                )
-                .child(traffic_light("tb-max", 0x28c840, "+", 0x0b5f1f).on_click(
-                    cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| window.zoom_window()),
-                ));
+                        }),
+                    ))
+                    .child(
+                        traffic_light("tb-min", 0xfebc2e, "minus", 0x7a4a00).on_click(cx.listener(
+                            |_: &mut AppView, _: &ClickEvent, window, _| window.minimize_window(),
+                        )),
+                    )
+                    .child(
+                        traffic_light("tb-max", 0x28c840, "plus", 0x0b5f1f).on_click(cx.listener(
+                            |_: &mut AppView, _: &ClickEvent, window, _| window.zoom_window(),
+                        )),
+                    );
             let drag = div()
                 .id("titlebar-drag")
                 .flex()
@@ -1718,11 +1805,10 @@ impl AppView {
                     .justify_center()
                     .w(px(46.))
                     .h_full()
-                    .text_size(px(12.))
                     .text_color(rgb(C_MUTED))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(0xfde3e1)))
-                    .child("✕")
+                    .child(icon_svg("x", 14., C_FG))
                     .on_click(cx.listener(|_: &mut AppView, _: &ClickEvent, window, _| {
                         window.remove_window()
                     }));
@@ -2060,7 +2146,7 @@ impl AppView {
                         .text_size(px(12.))
                         .text_color(rgb(C_MUTED))
                         .cursor_pointer()
-                        .child("×")
+                        .child(icon_svg("x", 14., C_MUTED))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.status = None;
                             cx.notify();
@@ -2076,7 +2162,7 @@ impl AppView {
         let running_count = specs.iter().filter(|m| mounts::is_running(&m.id)).count();
         let empty = specs.is_empty();
 
-        let action = key("mounts-new", "＋ 新建挂载", KeyTone::Run, false)
+        let action = key_icon("mounts-new", "plus", "新建挂载", KeyTone::Run, false)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_mount(None, cx)))
             .into_any_element();
 
@@ -2088,7 +2174,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .gap(px(10.))
-                    .child(icon_tile("▣", true))
+                    .child(icon_tile("hard-drive", true))
                     .child(
                         div()
                             .text_size(px(16.))
@@ -2254,7 +2340,7 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(C_BORDER))
                     .bg(rgb(C_RAISED))
-                    .child(icon_tile(protocol_glyph(protocol), running))
+                    .child(icon_tile(protocol_icon(protocol), running))
                     .child(
                         div()
                             .flex()
@@ -2290,7 +2376,7 @@ impl AppView {
                                     .text_size(px(12.))
                                     .text_color(rgb(C_MUTED))
                                     .child(format!("{storage_name} · {path_label}"))
-                                    .child("→")
+                                    .child(icon_svg("arrow-right", 13., C_MUTED))
                                     .child(mono(
                                         target_text,
                                         if running { C_PRIMARY } else { C_MUTED },
@@ -2383,7 +2469,7 @@ impl AppView {
 
     fn render_storages(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let connections = self.config.connections.clone();
-        let action = key("storages-new", "＋ 新建云存储", KeyTone::Run, false)
+        let action = key_icon("storages-new", "plus", "新建云存储", KeyTone::Run, false)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_storage(cx)))
             .into_any_element();
 
@@ -2395,7 +2481,7 @@ impl AppView {
                     .justify_center()
                     .gap(px(10.))
                     .py(px(40.))
-                    .child(icon_tile("☁", true))
+                    .child(icon_tile("cloud", true))
                     .child(
                         div()
                             .text_size(px(16.))
@@ -2406,9 +2492,10 @@ impl AppView {
                         "添加 S3 兼容存储（固定桶）、SFTP 或 WebDAV 连接，密钥只存系统钥匙串。",
                     ))
                     .child(
-                        key(
+                        key_icon(
                             "empty-new-storage",
-                            "＋ 新建云存储",
+                            "plus",
+                            "新建云存储",
                             KeyTone::Outline,
                             false,
                         )
@@ -2497,7 +2584,7 @@ impl AppView {
                             .flex_row()
                             .items_start()
                             .gap(px(10.))
-                            .child(icon_tile(protocol_glyph(conn.protocol), false))
+                            .child(icon_tile(protocol_icon(conn.protocol), false))
                             .child(body)
                             .child(status_badge),
                     )
@@ -2630,25 +2717,31 @@ impl AppView {
             format!("编辑云存储 · {name}")
         };
 
-        let back = key("form-back", "← 返回云存储", KeyTone::Plastic, true).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.screen = Screen::Storages;
-                this.status = None;
-                cx.notify();
-            },
-        ));
+        let back = key_icon(
+            "form-back",
+            "arrow-left",
+            "返回云存储",
+            KeyTone::Plastic,
+            true,
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.screen = Screen::Storages;
+            this.status = None;
+            cx.notify();
+        }));
 
         let mut proto_row = div().flex().flex_row().gap(px(8.));
         for p in Protocol::ALL {
             let selected = p == protocol;
             let label = match p {
-                Protocol::S3 => format!("{} S3 兼容", protocol_glyph(p)),
-                Protocol::Sftp => format!("{} SFTP", protocol_glyph(p)),
-                Protocol::WebDav => format!("{} WebDAV", protocol_glyph(p)),
+                Protocol::S3 => "S3 兼容",
+                Protocol::Sftp => "SFTP",
+                Protocol::WebDav => "WebDAV",
             };
             proto_row = proto_row.child(
-                seg(
+                seg_icon(
                     SharedString::from(format!("form-proto-{}", p.badge())),
+                    protocol_icon(p),
                     label,
                     selected,
                 )
@@ -2983,45 +3076,49 @@ impl AppView {
         for (i, (num, label)) in steps.iter().enumerate() {
             let active = i == step;
             let done = i < step;
-            stepper = stepper.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(11.))
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(rgb(if active {
-                        C_PRIMARY
-                    } else if done {
-                        C_ACCENT
-                    } else {
-                        C_BORDER
-                    }))
-                    .bg(rgb(if active {
-                        C_PRIMARY_WASH
-                    } else if done {
-                        C_ACCENT_WASH
-                    } else {
-                        C_RAISED
-                    }))
-                    .text_size(px(12.))
-                    .font_weight(FontWeight(600.))
-                    .text_color(rgb(if active {
-                        C_PRIMARY
-                    } else if done {
-                        C_ACCENT
-                    } else {
-                        C_MUTED
-                    }))
-                    .child(if done {
-                        format!("✓ {label}")
-                    } else {
-                        format!("{num}  {label}")
-                    }),
-            );
+            stepper =
+                stepper.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(30.))
+                        .px(px(11.))
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(rgb(if active {
+                            C_PRIMARY
+                        } else if done {
+                            C_ACCENT
+                        } else {
+                            C_BORDER
+                        }))
+                        .bg(rgb(if active {
+                            C_PRIMARY_WASH
+                        } else if done {
+                            C_ACCENT_WASH
+                        } else {
+                            C_RAISED
+                        }))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight(600.))
+                        .text_color(rgb(if active {
+                            C_PRIMARY
+                        } else if done {
+                            C_ACCENT
+                        } else {
+                            C_MUTED
+                        }))
+                        .children(done.then(|| {
+                            icon_svg("check", 13., if active { C_PRIMARY } else { C_ACCENT })
+                        }))
+                        .child(if done {
+                            label.to_string()
+                        } else {
+                            format!("{num}  {label}")
+                        }),
+                );
             if i < 2 {
                 stepper = stepper.child(
                     div()
@@ -3134,7 +3231,7 @@ impl AppView {
                     .justify_center()
                     .gap(px(10.))
                     .py(px(36.))
-                    .child(icon_tile("☁", true))
+                    .child(icon_tile("cloud", true))
                     .child(
                         div()
                             .text_size(px(15.))
@@ -3148,7 +3245,14 @@ impl AppView {
                             .child("先创建一个 S3 / SFTP / WebDAV 连接，再回来挂载目录。"),
                     )
                     .child(
-                        key("wiz-go-storage", "＋ 去新建云存储", KeyTone::Run, false).on_click(
+                        key_icon(
+                            "wiz-go-storage",
+                            "plus",
+                            "去新建云存储",
+                            KeyTone::Run,
+                            false,
+                        )
+                        .on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.open_new_storage(cx)),
                         ),
                     ),
@@ -3179,7 +3283,7 @@ impl AppView {
                         this.wizard.sub.clear();
                         cx.notify();
                     }))
-                    .child(icon_tile(protocol_glyph(conn.protocol), is_selected))
+                    .child(icon_tile(protocol_icon(conn.protocol), is_selected))
                     .child(
                         div()
                             .flex()
@@ -3208,20 +3312,19 @@ impl AppView {
                                     .child(conn.summary()),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .text_color(rgb(if is_selected {
-                                C_PRIMARY
-                            } else {
-                                C_ALUMINUM_DEEP
-                            }))
-                            .child(if is_selected {
-                                "●".to_string()
-                            } else {
-                                "○".to_string()
-                            }),
-                    );
+                    .child(icon_svg(
+                        if is_selected {
+                            "circle-check"
+                        } else {
+                            "circle"
+                        },
+                        18.,
+                        if is_selected {
+                            C_PRIMARY
+                        } else {
+                            C_ALUMINUM_DEEP
+                        },
+                    ));
                 list = list.child(row);
             }
         }
@@ -3243,16 +3346,21 @@ impl AppView {
                     )),
                 )
                 .child(
-                    key("wiz-step0-next", "下一步：选择目录 →", KeyTone::Run, false).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if this.wizard.storage_id.is_none() {
-                                this.set_status(false, "请先选择一个云存储", cx);
-                                return;
-                            }
-                            this.wizard.step = 1;
-                            this.begin_browse(cx);
-                        }),
-                    ),
+                    key_icon_right(
+                        "wiz-step0-next",
+                        "chevron-right",
+                        "下一步：选择目录",
+                        KeyTone::Run,
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.wizard.storage_id.is_none() {
+                            this.set_status(false, "请先选择一个云存储", cx);
+                            return;
+                        }
+                        this.wizard.step = 1;
+                        this.begin_browse(cx);
+                    })),
                 ),
         );
         div().flex().flex_col().child(list).into_any_element()
@@ -3318,22 +3426,22 @@ impl AppView {
         let parent = rclone::browse_parent(&conn, &self.wizard.sub);
         let up = if let Some(parent_path) = parent {
             let label = if is_sftp && normalized == "~" {
-                "↑ 服务器根目录"
+                "服务器根目录"
             } else {
-                "↑ 上一层"
+                "上一层"
             };
-            key("wiz-up", label, KeyTone::Plastic, true)
+            key_icon("wiz-up", "arrow-up", label, KeyTone::Plastic, true)
                 .h(px(32.))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.wizard.sub = parent_path.clone();
                     this.load_dirs(cx);
                 }))
         } else {
-            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true).h(px(32.))
+            key_icon("wiz-up", "arrow-up", "上一层", KeyTone::Ghost, true).h(px(32.))
         };
         let home_button = if is_sftp {
             Some(
-                key("wiz-home", "⌂ 主目录", KeyTone::Plastic, true)
+                key_icon("wiz-home", "house", "主目录", KeyTone::Plastic, true)
                     .h(px(32.))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         if rclone::normalize_sftp_path(&this.wizard.sub) != "~" {
@@ -3369,7 +3477,7 @@ impl AppView {
             head_actions = head_actions.child(home);
         }
         head_actions = head_actions.child(up).child(
-            key("wiz-refresh", "刷新", KeyTone::Plastic, true)
+            key_icon("wiz-refresh", "refresh-cw", "刷新", KeyTone::Plastic, true)
                 .h(px(32.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx))),
         );
@@ -3379,7 +3487,7 @@ impl AppView {
             .items_center()
             .gap(px(12.))
             .flex_none()
-            .child(icon_tile(protocol_glyph(conn.protocol), true))
+            .child(icon_tile(protocol_icon(conn.protocol), true))
             .child(
                 div()
                     .flex()
@@ -3461,7 +3569,7 @@ impl AppView {
                 C_PRIMARY
             }))
             .bg(rgb(C_RAISED))
-            .child(mono("⌕", C_MUTED))
+            .child(icon_svg("search", 16., C_MUTED))
             .child(self.dir_jump.clone());
         let hidden_toggle = toggle_switch("wiz-show-hidden", self.show_hidden_dirs).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -3647,13 +3755,10 @@ impl AppView {
                             }
                         }),
                     )
-                    .child(mono(
-                        if is_selected { "▰" } else { "▹" },
-                        if is_selected {
-                            C_PRIMARY
-                        } else {
-                            C_ALUMINUM_DEEP
-                        },
+                    .child(icon_svg(
+                        if is_selected { "folder-open" } else { "folder" },
+                        18.,
+                        if is_selected { C_PRIMARY } else { C_MUTED },
                     ))
                     .child(
                         div()
@@ -3746,7 +3851,7 @@ impl AppView {
                         .text_color(rgb(C_MUTED))
                         .child("已选目录"),
                 )
-                .child(mono("▹", C_PRIMARY))
+                .child(icon_svg("folder-open", 16., C_PRIMARY))
                 .child(
                     div()
                         .max_w(px(320.))
@@ -3773,12 +3878,18 @@ impl AppView {
             .border_t_1()
             .border_color(rgb(C_BORDER))
             .child(
-                key("wiz-step1-back", "← 上一步", KeyTone::Plastic, false)
-                    .h(px(38.))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.wizard.step = 0;
-                        cx.notify();
-                    })),
+                key_icon(
+                    "wiz-step1-back",
+                    "arrow-left",
+                    "上一步",
+                    KeyTone::Plastic,
+                    false,
+                )
+                .h(px(38.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.wizard.step = 0;
+                    cx.notify();
+                })),
             )
             .child(selected_chip)
             .child(div().flex_1())
@@ -3790,28 +3901,33 @@ impl AppView {
                 },
             ))
             .child(
-                key("wiz-step1-next", "下一步：挂载选项 →", KeyTone::Run, false)
-                    .h(px(38.))
-                    .min_w(px(168.))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(sel) = this.wizard.selected_dir.clone() {
-                            let Some(conn) = this
-                                .wizard
-                                .storage_id
-                                .as_ref()
-                                .and_then(|id| this.config.connection(id))
-                                .cloned()
-                            else {
-                                this.set_status(false, "所选云存储不存在", cx);
-                                return;
-                            };
-                            this.wizard.sub =
-                                rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
-                            this.wizard.selected_dir = None;
-                        }
-                        this.wizard.step = 2;
-                        cx.notify();
-                    })),
+                key_icon_right(
+                    "wiz-step1-next",
+                    "chevron-right",
+                    "下一步：挂载选项",
+                    KeyTone::Run,
+                    false,
+                )
+                .h(px(38.))
+                .min_w(px(168.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(sel) = this.wizard.selected_dir.clone() {
+                        let Some(conn) = this
+                            .wizard
+                            .storage_id
+                            .as_ref()
+                            .and_then(|id| this.config.connection(id))
+                            .cloned()
+                        else {
+                            this.set_status(false, "所选云存储不存在", cx);
+                            return;
+                        };
+                        this.wizard.sub = rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
+                        this.wizard.selected_dir = None;
+                    }
+                    this.wizard.step = 2;
+                    cx.notify();
+                })),
             );
 
         panel()
@@ -3847,7 +3963,7 @@ impl AppView {
                 .flex_row()
                 .items_center()
                 .gap(px(10.))
-                .child(icon_tile(protocol_glyph(conn.protocol), true))
+                .child(icon_tile(protocol_icon(conn.protocol), true))
                 .child(
                     div()
                         .flex()
@@ -3895,14 +4011,15 @@ impl AppView {
             let mut type_row = div().flex().flex_row().gap(px(8.));
             for dt in [DriveType::Local, DriveType::Network] {
                 let selected = self.wizard.drive_type == dt;
-                let icon = match dt {
-                    DriveType::Local => "▣ 本地盘",
-                    DriveType::Network => "⇄ 网络驱动器",
+                let (icon, label) = match dt {
+                    DriveType::Local => ("hard-drive", "本地盘"),
+                    DriveType::Network => ("network", "网络驱动器"),
                 };
                 type_row = type_row.child(
-                    seg(
+                    seg_icon(
                         SharedString::from(format!("wiz-drive-{}", dt.label())),
                         icon,
+                        label,
                         selected,
                     )
                     .on_click(cx.listener(
@@ -4105,12 +4222,17 @@ impl AppView {
         }
         footer = footer
             .child(
-                key("wiz-step2-back", "← 上一步", KeyTone::Plastic, false).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.wizard.step = 1;
-                        this.load_dirs(cx);
-                    },
-                )),
+                key_icon(
+                    "wiz-step2-back",
+                    "arrow-left",
+                    "上一步",
+                    KeyTone::Plastic,
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.wizard.step = 1;
+                    this.load_dirs(cx);
+                })),
             )
             .child(div().flex_1())
             .child(
@@ -4174,7 +4296,7 @@ impl AppView {
                     .flex_row()
                     .items_center()
                     .gap(px(10.))
-                    .child(icon_tile("⟳", true))
+                    .child(icon_tile("rotate-cw", true))
                     .child(
                         div()
                             .flex()
@@ -4655,7 +4777,7 @@ impl Render for AppView {
             .bg(rgb(C_SURFACE))
             .text_color(rgb(C_FG))
             .text_size(px(13.))
-            .font_family(ui_font())
+            .font(app_font())
             .child(self.render_titlebar(cx))
             .child(
                 div()
