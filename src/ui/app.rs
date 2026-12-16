@@ -530,6 +530,7 @@ struct WizardState {
     step: usize,
     storage_id: Option<String>,
     sub: String,
+    selected_dir: Option<String>,
     edit_id: Option<String>,
     dirs: Vec<String>,
     dirs_loading: bool,
@@ -581,6 +582,24 @@ struct EngineInfo {
 struct ScrollDrag {
     id: &'static str,
     grab: f32,
+}
+
+fn browse_display(conn: &Connection, sub: &str) -> String {
+    if matches!(conn.config, ProtocolConfig::Sftp(_)) {
+        let p = rclone::normalize_sftp_path(sub);
+        match p.as_str() {
+            "~" => "~（用户主目录）".to_string(),
+            "/" => "/（服务器根目录）".to_string(),
+            _ => p,
+        }
+    } else {
+        let trimmed = sub.trim_matches('/');
+        if trimmed.is_empty() {
+            "/（根目录）".to_string()
+        } else {
+            format!("/{trimmed}")
+        }
+    }
 }
 
 /// (viewport_height, max_scroll, thumb_height, thumb_top)
@@ -688,6 +707,7 @@ impl AppView {
                 step: 0,
                 storage_id: first_storage,
                 sub: String::new(),
+                selected_dir: None,
                 edit_id: None,
                 dirs: Vec::new(),
                 dirs_loading: false,
@@ -886,6 +906,7 @@ impl AppView {
         let s = self.config.settings.clone();
         self.wizard.step = 0;
         self.wizard.sub.clear();
+        self.wizard.selected_dir = None;
         self.wizard.edit_id = None;
         self.wizard.dirs.clear();
         self.wizard.dirs_error = None;
@@ -1080,6 +1101,7 @@ impl AppView {
     fn load_dirs(&mut self, cx: &mut Context<Self>) {
         self.wizard.dir_request += 1;
         let req = self.wizard.dir_request;
+        self.wizard.selected_dir = None;
         self.clear_dir_jump(cx);
         self.dir_scroll.set_offset(point(px(0.), px(0.)));
         if self.wizard.step == 1 {
@@ -1130,6 +1152,22 @@ impl AppView {
         );
     }
 
+    fn begin_browse(&mut self, cx: &mut Context<Self>) {
+        let conn = self
+            .wizard
+            .storage_id
+            .as_ref()
+            .and_then(|id| self.config.connection(id))
+            .cloned();
+        self.wizard.sub = conn
+            .as_ref()
+            .map(rclone::initial_browse_path)
+            .unwrap_or_default();
+        self.wizard.selected_dir = None;
+        self.dir_jump_focus_pending = true;
+        self.load_dirs(cx);
+    }
+
     fn open_new_mount(&mut self, preset_storage: Option<String>, cx: &mut Context<Self>) {
         self.reset_wizard_defaults(cx);
         self.wizard.storage_id =
@@ -1146,7 +1184,7 @@ impl AppView {
         self.wizard.step = 1;
         self.screen = Screen::MountWizard;
         self.status = None;
-        self.load_dirs(cx);
+        self.begin_browse(cx);
     }
 
     fn open_edit_mount(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1156,7 +1194,12 @@ impl AppView {
         self.reset_wizard_defaults(cx);
         self.wizard.edit_id = Some(spec.id.clone());
         self.wizard.storage_id = Some(spec.storage_id.clone());
-        self.wizard.sub = spec.path.clone();
+        self.wizard.sub = self
+            .config
+            .connection(&spec.storage_id)
+            .map(|c| rclone::normalize_browse_path(c, &spec.path))
+            .unwrap_or_else(|| spec.path.clone());
+        self.wizard.selected_dir = None;
         self.wizard.read_only = spec.prefs.read_only;
         self.wizard.cache = spec.prefs.cache_mode;
         self.wizard.drive_type = spec.prefs.drive_type;
@@ -1932,6 +1975,9 @@ impl AppView {
         let query = self.dir_jump_query.trim().to_lowercase();
         if query.is_empty() {
             self.dir_jump_match = None;
+            if self.wizard.selected_dir.is_some() {
+                self.wizard.selected_dir = None;
+            }
             cx.notify();
             return;
         }
@@ -1940,6 +1986,7 @@ impl AppView {
             .iter()
             .position(|d| d.to_lowercase().starts_with(&query));
         self.dir_jump_match = idx;
+        self.wizard.selected_dir = idx.and_then(|i| dirs.get(i).cloned());
         if let Some(i) = idx {
             self.dir_scroll.scroll_to_top_of_item(i);
         }
@@ -3203,9 +3250,7 @@ impl AppView {
                                 return;
                             }
                             this.wizard.step = 1;
-                            this.wizard.sub.clear();
-                            this.dir_jump_focus_pending = true;
-                            this.load_dirs(cx);
+                            this.begin_browse(cx);
                         }),
                     ),
                 ),
@@ -3224,48 +3269,62 @@ impl AppView {
             self.wizard.step = 0;
             return self.render_wizard_storage(cx);
         };
+        let is_sftp = matches!(conn.config, ProtocolConfig::Sftp(_));
         let root_label = match &conn.config {
             ProtocolConfig::S3(c) => format!("{} › {}", conn.name, c.bucket),
-            _ => conn.name.clone(),
+            ProtocolConfig::Sftp(c) => format!("{} · {}@{}", conn.name, c.user, c.host),
+            ProtocolConfig::WebDav(_) => conn.name.clone(),
         };
         let protocol_tag = match conn.protocol {
             Protocol::S3 => "固定桶",
-            Protocol::Sftp => "远程路径",
-            Protocol::WebDav => "远程路径",
+            Protocol::Sftp => "SFTP",
+            Protocol::WebDav => "WebDAV",
         };
-        let path_text = if self.wizard.sub.is_empty() {
-            "/（根目录）".to_string()
-        } else {
-            format!("/{}", self.wizard.sub)
-        };
+        let path_text = browse_display(&conn, &self.wizard.sub);
 
-        let up_disabled = self.wizard.sub.is_empty();
-        let up = if up_disabled {
-            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true)
-        } else {
-            key("wiz-up", "↑ 上一层", KeyTone::Plastic, true).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    let mut parts: Vec<String> = this
-                        .wizard
-                        .sub
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_string())
-                        .collect();
-                    parts.pop();
-                    this.wizard.sub = parts.join("/");
+        let parent = rclone::browse_parent(&conn, &self.wizard.sub);
+        let up = if let Some(parent_path) = parent.clone() {
+            let cur = rclone::normalize_sftp_path(&self.wizard.sub);
+            let label = if is_sftp && cur == "~" {
+                "↑ 服务器根目录"
+            } else {
+                "↑ 上一层"
+            };
+            key("wiz-up", label, KeyTone::Plastic, true).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    this.wizard.sub = parent_path.clone();
                     this.load_dirs(cx);
                 },
             ))
+        } else {
+            key("wiz-up", "↑ 上一层", KeyTone::Ghost, true)
+        };
+        let home_button = if is_sftp {
+            Some(
+                key("wiz-home", "主目录", KeyTone::Plastic, true).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        if rclone::normalize_sftp_path(&this.wizard.sub) != "~" {
+                            this.wizard.sub = "~".to_string();
+                            this.load_dirs(cx);
+                        }
+                    },
+                )),
+            )
+        } else {
+            None
         };
 
         let all_dirs = self.wizard.dirs.clone();
         let hidden_count = all_dirs.iter().filter(|d| d.starts_with('.')).count();
         let visible = self.visible_dirs();
+        let selected_dir = self.wizard.selected_dir.clone();
+        let selected_full = selected_dir
+            .as_ref()
+            .map(|name| rclone::join_browse_path(&conn, &self.wizard.sub, name));
         let query = self.dir_jump_query.clone();
         let jump_match_name = self.dir_jump_match.and_then(|i| visible.get(i).cloned());
         let (hint_text, hint_color) = if query.is_empty() {
-            ("直接输入字母即可定位文件夹".to_string(), C_MUTED)
+            ("单击选中，双击进入文件夹".to_string(), C_MUTED)
         } else if let Some(name) = &jump_match_name {
             (format!("已定位：{name}"), C_PRIMARY)
         } else {
@@ -3294,8 +3353,16 @@ impl AppView {
         let hidden_toggle = toggle_switch("wiz-show-hidden", self.show_hidden_dirs).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.show_hidden_dirs = !this.show_hidden_dirs;
+                if !this.show_hidden_dirs {
+                    if let Some(sel) = this.wizard.selected_dir.clone() {
+                        if sel.starts_with('.') {
+                            this.wizard.selected_dir = None;
+                        }
+                    }
+                }
                 this.dir_jump_focus_pending = true;
                 this.apply_dir_jump(cx);
+                cx.notify();
             }),
         );
 
@@ -3335,6 +3402,10 @@ impl AppView {
                 .min_h(px(0.))
                 .items_center()
                 .justify_center()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(C_BORDER))
+                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child("正在读取目录…")
@@ -3363,6 +3434,10 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(C_BORDER))
+                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child("此目录下没有子文件夹")
@@ -3377,36 +3452,61 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .gap(px(4.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(C_BORDER))
+                .bg(rgb(C_RAISED))
                 .text_size(px(13.))
                 .text_color(rgb(C_MUTED))
                 .child(format!("此目录下有 {hidden_count} 个隐藏文件夹"))
                 .child("打开“显示隐藏文件夹”后可见")
                 .into_any_element()
         } else {
+            let total = visible.len();
             let mut rows: Vec<AnyElement> = Vec::new();
             for (idx, dir) in visible.iter().enumerate() {
                 let d = dir.clone();
-                let is_match = self.dir_jump_match == Some(idx);
+                let dbl = dir.clone();
+                let conn_click = conn.clone();
+                let is_selected = selected_dir.as_deref() == Some(dir.as_str());
                 let is_hidden = dir.starts_with('.');
-                let row = div()
+                let is_last = idx + 1 == total;
+                let mut row = div()
                     .id(SharedString::from(format!("wiz-dir-{}", dir)))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .h(px(40.))
+                    .h(px(38.))
                     .px(px(12.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgb(if is_match { C_PRIMARY } else { C_BORDER }))
-                    .bg(rgb(if is_match { C_PRIMARY_WASH } else { C_RAISED }))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(C_PRIMARY_WASH)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let joined = rclone::join_remote(&[&this.wizard.sub, &d]);
-                        this.wizard.sub = joined;
-                        this.load_dirs(cx);
+                    .bg(rgb(if is_selected {
+                        C_PRIMARY_WASH
+                    } else {
+                        C_RAISED
                     }))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(rgb(if is_selected {
+                            C_PRIMARY_WASH
+                        } else {
+                            C_PLASTIC
+                        }))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            if ev.click_count >= 2 {
+                                let joined =
+                                    rclone::join_browse_path(&conn_click, &this.wizard.sub, &dbl);
+                                this.wizard.sub = joined;
+                                this.load_dirs(cx);
+                            } else {
+                                this.wizard.selected_dir = Some(d.clone());
+                                this.dir_jump_match = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -3414,44 +3514,78 @@ impl AppView {
                             .items_center()
                             .gap(px(8.))
                             .child(mono(
-                                if is_match {
-                                    "●"
-                                } else if is_hidden {
-                                    "·"
+                                "▸",
+                                if is_selected {
+                                    C_PRIMARY
                                 } else {
-                                    "▸"
+                                    C_ALUMINUM_DEEP
                                 },
-                                if is_match { C_PRIMARY } else { C_MUTED },
                             ))
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight(if is_match { 600. } else { 500. }))
+                                    .font_weight(FontWeight(if is_selected { 600. } else { 500. }))
+                                    .text_color(rgb(if is_hidden { C_MUTED } else { C_FG }))
                                     .child(dir.clone()),
                             ),
                     )
-                    .child(if is_match {
-                        badge("已定位", C_PRIMARY, true)
+                    .child(if is_selected {
+                        badge("已选", C_PRIMARY, true)
                     } else if is_hidden {
                         badge("隐藏", C_MUTED, false)
                     } else {
-                        badge("进入 ›", C_MUTED, false)
+                        div()
                     });
+                if !is_last {
+                    row = row.border_b_1().border_color(rgb(C_BORDER));
+                }
                 rows.push(row.into_any_element());
             }
             let list = div()
                 .id("wiz-dir-list")
                 .flex()
                 .flex_col()
-                .gap(px(6.))
                 .flex_1()
                 .min_h(px(0.))
                 .w_full()
+                .bg(rgb(C_RAISED))
                 .overflow_y_scroll()
                 .track_scroll(&self.dir_scroll)
                 .children(rows);
-            self.with_scrollbar("wiz-dir-list", self.dir_scroll.clone(), list, cx)
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(C_BORDER))
+                .bg(rgb(C_RAISED))
+                .overflow_hidden()
+                .child(self.with_scrollbar("wiz-dir-list", self.dir_scroll.clone(), list, cx))
                 .into_any_element()
+        };
+
+        let footer_info: AnyElement = if let Some(full) = selected_full.clone() {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .child(legend("已选", C_MUTED))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .truncate()
+                        .font_family(mono_font())
+                        .text_size(px(12.))
+                        .text_color(rgb(C_PRIMARY))
+                        .child(browse_display(&conn, &full)),
+                )
+                .into_any_element()
+        } else {
+            legend("单击选中，双击进入", C_MUTED).into_any_element()
         };
 
         let body =
@@ -3479,6 +3613,7 @@ impl AppView {
                                 .child(legend("选择要挂载的目录", C_MUTED)),
                         )
                         .child(div().flex_1())
+                        .children(home_button)
                         .child(up)
                         .child(key("wiz-refresh", "刷新", KeyTone::Plastic, true).on_click(
                             cx.listener(|this, _: &ClickEvent, _, cx| this.load_dirs(cx)),
@@ -3528,7 +3663,7 @@ impl AppView {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(10.))
                         .mt(px(12.))
                         .pt(px(10.))
                         .border_t_1()
@@ -3541,10 +3676,26 @@ impl AppView {
                                 }),
                             ),
                         )
+                        .child(footer_info)
                         .child(div().flex_1())
                         .child(
                             key("wiz-step1-next", "下一步：挂载选项 →", KeyTone::Run, false)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    if let Some(sel) = this.wizard.selected_dir.clone() {
+                                        let Some(conn) = this
+                                            .wizard
+                                            .storage_id
+                                            .as_ref()
+                                            .and_then(|id| this.config.connection(id))
+                                            .cloned()
+                                        else {
+                                            this.set_status(false, "所选云存储不存在", cx);
+                                            return;
+                                        };
+                                        this.wizard.sub =
+                                            rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
+                                        this.wizard.selected_dir = None;
+                                    }
                                     this.wizard.step = 2;
                                     cx.notify();
                                 })),
@@ -3568,26 +3719,32 @@ impl AppView {
         let label = mounts::make_label(&conn.name, &self.wizard.sub);
 
         // 概要
-        let summary =
-            panel().bg(rgb(C_PLASTIC)).child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(icon_tile(protocol_glyph(conn.protocol), true))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight(600.))
-                                    .child(label.clone()),
-                            )
-                            .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+        let summary = panel().bg(rgb(C_PLASTIC)).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(icon_tile(protocol_glyph(conn.protocol), true))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight(600.))
+                                .child(label.clone()),
+                        )
+                        .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
+                            if matches!(conn.config, ProtocolConfig::Sftp(_)) {
+                                format!(
+                                    "{} · {}",
+                                    conn.name,
+                                    browse_display(&conn, &self.wizard.sub)
+                                )
+                            } else {
                                 format!(
                                     "{} · {} › {}",
                                     conn.name,
@@ -3597,12 +3754,13 @@ impl AppView {
                                     } else {
                                         self.wizard.sub.clone()
                                     }
-                                ),
-                            )),
-                    )
-                    .child(div().flex_1())
-                    .child(badge(conn.protocol.badge(), C_FG, false)),
-            );
+                                )
+                            },
+                        )),
+                )
+                .child(div().flex_1())
+                .child(badge(conn.protocol.badge(), C_FG, false)),
+        );
 
         // 挂载位置
         let mut options = panel()

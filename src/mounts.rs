@@ -94,10 +94,13 @@ pub fn save_mounts(mounts: &[MountSpec]) -> Result<(), String> {
 /// 显示名称：存储名 + 末级目录，例如 "素材归档 · 2025"。
 pub fn make_label(storage_name: &str, sub: &str) -> String {
     let sub = sub.trim_matches('/');
-    if sub.is_empty() {
+    if sub.is_empty() || sub == "~" {
         return storage_name.to_string();
     }
     let last = sub.rsplit('/').next().unwrap_or(sub);
+    if last.is_empty() || last == "~" {
+        return storage_name.to_string();
+    }
     format!("{storage_name} · {last}")
 }
 

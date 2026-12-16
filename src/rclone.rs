@@ -171,10 +171,142 @@ fn base_path(conn: &Connection) -> String {
     }
 }
 
+/// 规范化 SFTP 浏览路径：
+/// - `~` / `~/x` 表示相对用户主目录
+/// - `/x` 表示服务器绝对路径（“/”为服务器根）
+pub fn normalize_sftp_path(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed == "~" || trimmed == "~/" {
+        return "~".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let parts: Vec<&str> = rest
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        return if parts.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{}", parts.join("/"))
+        };
+    }
+    let absolute = trimmed.starts_with('/');
+    let parts: Vec<&str> = trimmed
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if parts.is_empty() {
+        return if absolute {
+            "/".to_string()
+        } else {
+            "~".to_string()
+        };
+    }
+    if absolute {
+        format!("/{}", parts.join("/"))
+    } else {
+        format!("~/{}", parts.join("/"))
+    }
+}
+
+/// 进入目录选择器时的起始位置。SFTP 从连接配置的远程路径开始（默认主目录）；
+/// S3 固定桶与 WebDAV 从连接根开始。
+pub fn initial_browse_path(conn: &Connection) -> String {
+    match &conn.config {
+        ProtocolConfig::Sftp(c) => normalize_sftp_path(&c.remote_path),
+        _ => String::new(),
+    }
+}
+
+/// 兼容旧挂载配置：把已保存的路径转换为浏览路径。
+pub fn normalize_browse_path(conn: &Connection, sub: &str) -> String {
+    if !matches!(conn.config, ProtocolConfig::Sftp(_)) {
+        return sub.trim_matches('/').to_string();
+    }
+    if sub.starts_with('~') || sub.starts_with('/') {
+        normalize_sftp_path(sub)
+    } else if sub.is_empty() {
+        initial_browse_path(conn)
+    } else {
+        join_browse_path(conn, &initial_browse_path(conn), sub)
+    }
+}
+
+/// 在浏览路径下拼接一个子目录名。
+pub fn join_browse_path(conn: &Connection, base: &str, name: &str) -> String {
+    let name = name.trim_matches('/');
+    if matches!(conn.config, ProtocolConfig::Sftp(_)) {
+        let base = normalize_sftp_path(base);
+        let joined = if base == "~" {
+            format!("~/{name}")
+        } else if base == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", base.trim_end_matches('/'))
+        };
+        normalize_sftp_path(&joined)
+    } else {
+        join_remote(&[base, name])
+    }
+}
+
+/// 上一层目录。SFTP 在主目录“~”时返回服务器根“/”，服务器根没有上一层。
+pub fn browse_parent(conn: &Connection, sub: &str) -> Option<String> {
+    if matches!(conn.config, ProtocolConfig::Sftp(_)) {
+        let path = normalize_sftp_path(sub);
+        if path == "/" {
+            return None;
+        }
+        if path == "~" {
+            return Some("/".to_string());
+        }
+        let (prefix, rest) = if let Some(rest) = path.strip_prefix("~/") {
+            ("~", rest)
+        } else {
+            ("/", path.trim_start_matches('/'))
+        };
+        let mut parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        parts.pop();
+        if parts.is_empty() {
+            Some(prefix.to_string())
+        } else if prefix == "~" {
+            Some(format!("~/{}", parts.join("/")))
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    } else {
+        let trimmed = sub.trim_matches('/');
+        if trimmed.is_empty() {
+            None
+        } else {
+            let mut parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+            parts.pop();
+            Some(parts.join("/"))
+        }
+    }
+}
+
 /// 返回 `remote:path` 形式的 rclone 路径。
 pub fn remote_spec(conn: &Connection, sub: &str) -> String {
+    let name = remote_name(&conn.id);
+    if matches!(conn.config, ProtocolConfig::Sftp(_)) {
+        let path = if sub == "~" {
+            String::new()
+        } else if let Some(rest) = sub.strip_prefix("~/") {
+            rest.to_string()
+        } else if sub.starts_with('/') {
+            // SFTP 以 / 开头表示服务器绝对路径，不能被裁剪
+            sub.to_string()
+        } else if sub.is_empty() {
+            base_path(conn)
+        } else {
+            // 旧配置：相对 remote_path 的子路径
+            join_remote(&[&base_path(conn), sub])
+        };
+        return format!("{name}:{path}");
+    }
     let path = join_remote(&[&base_path(conn), sub]);
-    format!("{}:{}", remote_name(&conn.id), path)
+    format!("{name}:{path}")
 }
 
 /// 固定桶的根展示路径。
@@ -256,6 +388,7 @@ fn sort_dir_names(dirs: &mut Vec<String>) {
 /// 测试连接，返回耗时（毫秒）。
 pub fn test_connection(conn: &Connection, secret: &Secret) -> Result<u128, String> {
     let mut cmd = command(conn, secret)?;
+    let start_path = initial_browse_path(conn);
     cmd.arg("lsd")
         .arg("--max-depth")
         .arg("1")
@@ -267,7 +400,7 @@ pub fn test_connection(conn: &Connection, secret: &Secret) -> Result<u128, Strin
         .arg("8s")
         .arg("--timeout")
         .arg("15s")
-        .arg(remote_spec(conn, ""));
+        .arg(remote_spec(conn, &start_path));
     let start = std::time::Instant::now();
     run_capture(cmd)?;
     Ok(start.elapsed().as_millis())
@@ -376,6 +509,39 @@ mod tests {
                 remote_path: "/var/releases".into(),
             }),
         );
+        assert_eq!(initial_browse_path(&s), "/var/releases");
+        assert_eq!(remote_spec(&s, "/var/releases"), "cf_s1:/var/releases");
+        assert_eq!(
+            remote_spec(&s, "/var/releases/v1"),
+            "cf_s1:/var/releases/v1"
+        );
+        assert_eq!(remote_spec(&s, "~"), "cf_s1:");
+        assert_eq!(remote_spec(&s, "~/docs"), "cf_s1:docs");
+        assert_eq!(remote_spec(&s, "/"), "cf_s1:/".to_string());
         assert_eq!(remote_spec(&s, ""), "cf_s1:var/releases");
+        assert_eq!(browse_parent(&s, "/var/releases"), Some("/var".into()));
+        assert_eq!(browse_parent(&s, "/"), None);
+        assert_eq!(browse_parent(&s, "~"), Some("/".into()));
+        assert_eq!(browse_parent(&s, "~/docs"), Some("~".into()));
+        assert_eq!(join_browse_path(&s, "~", "docs"), "~/docs");
+        assert_eq!(join_browse_path(&s, "/", "home"), "/home");
+        assert_eq!(join_browse_path(&s, "/home", "u"), "/home/u");
+
+        let home = Connection::with_id(
+            "s2",
+            "box2",
+            crate::config::Protocol::Sftp,
+            ProtocolConfig::Sftp(SftpConfig {
+                host: "h".into(),
+                port: 22,
+                user: "u".into(),
+                auth: SftpAuth::Password,
+                key_file: String::new(),
+                remote_path: String::new(),
+            }),
+        );
+        assert_eq!(initial_browse_path(&home), "~");
+        assert_eq!(remote_spec(&home, "~"), "cf_s2:");
+        assert_eq!(browse_parent(&home, "~"), Some("/".into()));
     }
 }
