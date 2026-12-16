@@ -64,6 +64,34 @@ impl NativeWindow {
         #[cfg(target_os = "macos")]
         mac::show_and_activate(self.ns_window as *mut std::ffi::c_void);
     }
+
+    /// 把窗口唤醒到最前端并获取焦点（不置顶）。Windows 下通过附加到前台线程绕过前台锁。
+    pub fn focus_foreground(&self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let hwnd = self.hwnd as *mut core::ffi::c_void;
+            ShowWindow(hwnd, 9); // SW_RESTORE：还原最小化窗口，不改变最大化窗口的状态
+            let fg = GetForegroundWindow();
+            let fg_thread = if fg.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            };
+            let cur_thread = GetCurrentThreadId();
+            let attached = fg_thread != 0
+                && fg_thread != cur_thread
+                && AttachThreadInput(cur_thread, fg_thread, 1) != 0;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            SetActiveWindow(hwnd);
+            if attached {
+                AttachThreadInput(cur_thread, fg_thread, 0);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        self.show();
+    }
 }
 
 pub enum TrayCommand {
@@ -209,6 +237,13 @@ fn load_tray_icon() -> Result<Icon, String> {
 extern "system" {
     fn ShowWindow(hwnd: *mut core::ffi::c_void, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    fn GetForegroundWindow() -> *mut core::ffi::c_void;
+    fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, pid: *mut u32) -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: i32) -> i32;
+    fn BringWindowToTop(hwnd: *mut core::ffi::c_void) -> i32;
+    fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn SetActiveWindow(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
 }
 
 #[cfg(target_os = "macos")]

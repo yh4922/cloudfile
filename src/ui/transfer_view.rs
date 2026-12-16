@@ -250,6 +250,14 @@ impl TransferView {
             TransferStatus::Queued => {
                 if item.paused {
                     (C_MUTED, C_PLASTIC, C_BORDER, "已暂停".to_string(), "pause")
+                } else if item.error.is_some() {
+                    (
+                        0x9a5b00,
+                        0xfff4e0,
+                        0xf0d9b0,
+                        "等待重试".to_string(),
+                        "rotate-cw",
+                    )
                 } else {
                     (
                         C_MUTED,
@@ -319,6 +327,9 @@ impl TransferView {
             }
             if !item.eta.is_empty() && item.eta != "-" && !item.paused {
                 detail.push_str(&format!(" · 剩余 {}", item.eta));
+            }
+            if let Some(note) = &item.error {
+                detail.push_str(&format!(" · {note}"));
             }
         } else if item.status == TransferStatus::Completed && item.total_bytes > 0 {
             detail.push_str(&format!(
@@ -636,7 +647,28 @@ impl TransferView {
 }
 
 impl Render for TransferView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 任务栏进度：进行中显示进度，暂停时黄条，完成后清除
+        let snap = &self.snapshot;
+        let any_paused = snap.items.iter().any(|i| i.is_active() && i.paused);
+        let (state, completed, total) = if snap.active > 0 {
+            let total = snap.aggregate.total_bytes;
+            let done = if total > 0 {
+                snap.aggregate.done_bytes.min(total)
+            } else {
+                0
+            };
+            if any_paused {
+                (crate::taskbar::TaskbarState::Paused, done, total)
+            } else if total > 0 {
+                (crate::taskbar::TaskbarState::Normal, done, total)
+            } else {
+                (crate::taskbar::TaskbarState::Indeterminate, 0, 0)
+            }
+        } else {
+            (crate::taskbar::TaskbarState::None, 0, 0)
+        };
+        crate::taskbar::set_progress(window, completed, total, state);
         let body = self.render_body(cx);
         div()
             .flex()

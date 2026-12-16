@@ -108,6 +108,40 @@ pub fn set_paused(id: &str, paused: bool) -> Result<(), String> {
     Err(format!("调整上传速度失败：{last_err}"))
 }
 
+/// 查询某个挂载缓存目录中对应文件的大小（用于上传进度总大小）。
+/// 找不到时返回 0。
+pub fn cached_file_size(mount_id: &str, file: &str) -> u64 {
+    fn walk(dir: &Path, rel: &str, needle: &str, best: &mut u64) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let name = entry.file_name().to_string_lossy().to_string();
+            let next = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
+            if ft.is_dir() {
+                walk(&entry.path(), &next, needle, best);
+            } else if next == needle || next.ends_with(&format!("/{needle}")) {
+                if let Ok(meta) = entry.metadata() {
+                    *best = (*best).max(meta.len());
+                }
+            }
+        }
+    }
+    let root = cache_dir().join(mount_id).join("vfs");
+    if !root.exists() {
+        return 0;
+    }
+    let needle = file.replace('\\', "/");
+    let mut best = 0u64;
+    walk(&root, "", &needle, &mut best);
+    best
+}
+
 pub fn new_id() -> String {
     format!(
         "{:x}{:x}",

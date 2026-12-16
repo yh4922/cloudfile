@@ -76,6 +76,8 @@ pub struct TransferSnapshot {
 struct State {
     items: VecDeque<TransferItem>,
     aggregate: Aggregate,
+    /// 本轮上传中已完成的文件字节数（rclone 统计是累计值，需要扣除）
+    completed_offset: u64,
     next_id: u64,
     version: u64,
 }
@@ -85,6 +87,7 @@ impl State {
         Self {
             items: VecDeque::new(),
             aggregate: Aggregate::default(),
+            completed_offset: 0,
             next_id: 1,
             version: 1,
         }
@@ -162,6 +165,11 @@ impl State {
                     .items
                     .iter()
                     .any(|i| i.mount_id == mount_id && i.paused && i.is_active());
+                let known_size = crate::mounts::cached_file_size(mount_id, &file);
+                if self.active_count() == 0 {
+                    self.aggregate = Aggregate::default();
+                    self.completed_offset = 0;
+                }
                 self.items.push_back(TransferItem {
                     id,
                     mount_id: mount_id.to_string(),
@@ -171,19 +179,26 @@ impl State {
                     paused: mount_paused,
                     percent: None,
                     done_bytes: 0,
-                    total_bytes: 0,
+                    total_bytes: known_size,
                     speed: String::new(),
                     eta: String::new(),
                     error: None,
                 });
                 self.trim();
             }
-            // 新一轮传输开始，清空上一轮残留的聚合进度
-            if self.items.iter().all(|i| {
-                !matches!(i.status, TransferStatus::Uploading)
-                    && i.id != self.next_id.saturating_sub(1)
-            }) {
-                self.aggregate = Aggregate::default();
+            self.bump();
+            return;
+        }
+
+        if let Some(idx) = msg.find("vfs cache: failed to upload try #") {
+            // rclone 会自动按指数退避重试上传（没有最大次数），这里保持任务活跃，仅记录重试提示
+            let file = trim_file_prefix(&msg[..idx]);
+            let note = msg[idx..].to_string();
+            if let Some(item) = self.find_active_mut(mount_id, &file) {
+                item.status = TransferStatus::Queued;
+                item.error = Some(note);
+                item.speed.clear();
+                item.eta.clear();
             }
             self.bump();
             return;
@@ -196,18 +211,24 @@ impl State {
                 .map(trim_file_prefix)
                 .unwrap_or_default();
             let agg_total = self.aggregate.total_bytes;
+            let offset = self.completed_offset;
+            let mut finished_size = 0u64;
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
                 item.paused = false;
                 item.percent = Some(100.0);
                 if item.total_bytes == 0 {
-                    item.total_bytes = agg_total;
+                    item.total_bytes = agg_total.saturating_sub(offset);
                 }
                 item.done_bytes = item.total_bytes.max(item.done_bytes);
                 item.error = None;
+                finished_size = item.total_bytes;
             }
             if self.active_count() == 0 {
                 self.aggregate = Aggregate::default();
+                self.completed_offset = 0;
+            } else {
+                self.completed_offset = self.completed_offset.saturating_add(finished_size);
             }
             self.bump();
             return;
@@ -216,19 +237,25 @@ impl State {
         if let Some(idx) = msg.find("Copied (") {
             let file = trim_file_prefix(&msg[..idx]);
             let agg_total = self.aggregate.total_bytes;
+            let offset = self.completed_offset;
+            let mut finished_size = 0u64;
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
                 item.paused = false;
                 item.percent = Some(100.0);
-                if item.total_bytes == 0 && agg_total > 0 {
-                    item.total_bytes = agg_total;
-                    item.done_bytes = agg_total;
+                if item.total_bytes == 0 && agg_total > offset {
+                    item.total_bytes = agg_total - offset;
+                    item.done_bytes = item.total_bytes;
                 }
                 item.done_bytes = item.total_bytes.max(item.done_bytes);
                 item.error = None;
+                finished_size = item.total_bytes;
             }
             if self.active_count() == 0 {
                 self.aggregate = Aggregate::default();
+                self.completed_offset = 0;
+            } else {
+                self.completed_offset = self.completed_offset.saturating_add(finished_size);
             }
             self.bump();
             return;
@@ -258,29 +285,6 @@ impl State {
             return;
         }
 
-        if msg.contains("vfs cache: upload failed")
-            || msg.contains("Failed to copy")
-            || msg.contains("vfs cache: failed to upload")
-        {
-            let file = msg
-                .split(':')
-                .next()
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            if let Some(item) = self.find_active_mut(mount_id, &file) {
-                item.status = TransferStatus::Failed;
-                item.paused = false;
-                item.error = Some(msg.clone());
-                item.speed.clear();
-                item.eta.clear();
-            }
-            if self.active_count() == 0 {
-                self.aggregate = Aggregate::default();
-            }
-            self.bump();
-            return;
-        }
-
         if msg.contains("vfs cache: retry") {
             let file = msg
                 .split(':')
@@ -299,33 +303,66 @@ impl State {
         if active_ids.is_empty() {
             return;
         }
-        let changed = self.aggregate != agg;
-        self.aggregate = agg.clone();
+        // rclone 的统计是会话累计值（包含已完成文件），换算成本轮活跃任务的进度
+        let offset = self.completed_offset;
+        let active_known_total: u64 = self
+            .items
+            .iter()
+            .filter(|i| i.is_active())
+            .map(|i| i.total_bytes)
+            .sum();
+        let all_known = self
+            .items
+            .iter()
+            .filter(|i| i.is_active())
+            .all(|i| i.total_bytes > 0);
+        let remaining_total = if all_known && active_known_total > 0 {
+            active_known_total
+        } else {
+            agg.total_bytes.saturating_sub(offset)
+        };
+        let remaining_done = agg.done_bytes.saturating_sub(offset).min(remaining_total);
+        let converted = Aggregate {
+            done_bytes: remaining_done,
+            total_bytes: remaining_total,
+            percent: if remaining_total > 0 {
+                Some((remaining_done as f32 / remaining_total as f32) * 100.0)
+            } else {
+                agg.percent
+            },
+            speed: agg.speed.clone(),
+            eta: agg.eta.clone(),
+        };
+        let changed = self.aggregate != converted;
+        self.aggregate = converted.clone();
         if active_ids.len() == 1 {
             if let Some(item) = self.items.iter_mut().find(|i| i.id == active_ids[0]) {
                 if item.status == TransferStatus::Queued
-                    && (agg.done_bytes > 0 || agg.total_bytes > 0)
+                    && (converted.done_bytes > 0 || converted.total_bytes > 0)
                 {
                     item.status = TransferStatus::Uploading;
                 }
-                if agg.total_bytes > 0 {
+                if converted.total_bytes > 0 {
                     item.status = TransferStatus::Uploading;
-                    item.total_bytes = agg.total_bytes;
-                    item.done_bytes = agg.done_bytes;
-                    item.percent = agg.percent;
-                    item.speed = agg.speed.clone();
-                    item.eta = agg.eta.clone();
+                    if item.total_bytes == 0 {
+                        item.total_bytes = converted.total_bytes;
+                    }
+                    item.done_bytes = converted.done_bytes.min(item.total_bytes);
+                    item.percent =
+                        Some((item.done_bytes as f32 / item.total_bytes.max(1) as f32) * 100.0);
+                    item.speed = converted.speed.clone();
+                    item.eta = converted.eta.clone();
                 }
             }
         } else {
             // 多个文件同时上传：聚合进度在窗口顶部展示，条目只标记为上传中
             for id in active_ids {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-                    if agg.done_bytes > 0 && item.status == TransferStatus::Queued {
+                    if converted.done_bytes > 0 && item.status == TransferStatus::Queued {
                         item.status = TransferStatus::Uploading;
                     }
-                    item.speed = agg.speed.clone();
-                    item.eta = agg.eta.clone();
+                    item.speed = converted.speed.clone();
+                    item.eta = converted.eta.clone();
                 }
             }
         }
@@ -348,6 +385,7 @@ impl State {
         }
         if self.active_count() == 0 {
             self.aggregate = Aggregate::default();
+            self.completed_offset = 0;
         }
         if changed {
             self.bump();
@@ -611,7 +649,7 @@ mod tests {
             "2026/12/16 11:19:05 NOTICE:   36.215 MiB / 40 MiB, 91%, 1.2 MiB/s, ETA 3s",
         );
         assert_eq!(st.items[0].status, TransferStatus::Uploading);
-        assert_eq!(st.items[0].percent, Some(91.0));
+        assert!((st.items[0].percent.unwrap() - 90.54).abs() < 0.1);
         assert_eq!(st.aggregate.total_bytes, 40 * 1024 * 1024);
 
         st.apply_line(
@@ -626,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_failed_on_upload_failure() {
+    fn keeps_active_and_retries_on_upload_failure() {
         let mut st = State::new();
         st.apply_line(
             "m",
@@ -636,14 +674,24 @@ mod tests {
         st.apply_line(
             "m",
             "m",
-            "2026/12/16 11:19:02 ERROR : dir/a.zip: vfs cache: upload failed: connection reset",
+            "2026/12/16 11:19:02 ERROR : dir/a.zip: vfs cache: failed to upload try #1, will retry in 2s: connection reset",
         );
-        assert_eq!(st.items[0].status, TransferStatus::Failed);
+        // rclone 会自动重试，任务保持活跃而不是直接失败
+        assert_eq!(st.items[0].status, TransferStatus::Queued);
+        assert_eq!(st.active_count(), 1);
         assert!(st.items[0]
             .error
             .as_deref()
             .unwrap_or("")
-            .contains("connection reset"));
+            .contains("will retry"));
+
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:05 INFO  : dir/a.zip: Copied (new)",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Completed);
+        assert_eq!(st.active_count(), 0);
     }
 
     #[test]

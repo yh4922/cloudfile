@@ -1522,13 +1522,34 @@ impl AppView {
     }
 
     /// 同步传输状态；当最后一笔上传完成或失败时给出一次状态提示。
+    fn focus_transfer_window(handle: gpui::WindowHandle<TransferView>, cx: &mut App) {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(native) = crate::tray::NativeWindow::from_window(window) {
+                native.focus_foreground();
+            }
+            // 窗口内容不依赖焦点重绘，但会触发一次刷新以保证任务栏状态及时更新
+            window.refresh();
+            cx.notify();
+        });
+    }
+
     /// 打开或唤醒独立的文件上传进度窗口。
     fn open_transfer_window(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.transfer_window {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
+            if handle.update(cx, |_, _, _| ()).is_ok() {
+                // 仅在触发上传时唤醒到最前端并获取一次焦点（非置顶）
+                Self::focus_transfer_window(handle, cx);
+                cx.spawn(async move |_this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let _ = handle.update(cx, |_, window, _| {
+                        if let Some(native) = crate::tray::NativeWindow::from_window(window) {
+                            native.focus_foreground();
+                        }
+                    });
+                })
+                .detach();
                 return;
             }
             self.transfer_window = None;
@@ -1547,6 +1568,17 @@ impl AppView {
             |_window, cx| cx.new(TransferView::new),
         ) {
             self.transfer_window = Some(handle);
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let _ = handle.update(cx, |_, window, _| {
+                    if let Some(native) = crate::tray::NativeWindow::from_window(window) {
+                        native.focus_foreground();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
