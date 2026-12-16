@@ -78,6 +78,8 @@ struct State {
     aggregate: Aggregate,
     /// 本轮上传中已完成的文件字节数（rclone 统计是累计值，需要扣除）
     completed_offset: u64,
+    /// 最近一次重试错误对应的 (挂载 id, 文件)，用于关联 rclone 多行错误正文（如 HTTP 413）
+    pending_retry: Option<(String, String)>,
     next_id: u64,
     version: u64,
 }
@@ -88,6 +90,7 @@ impl State {
             items: VecDeque::new(),
             aggregate: Aggregate::default(),
             completed_offset: 0,
+            pending_retry: None,
             next_id: 1,
             version: 1,
         }
@@ -133,6 +136,33 @@ impl State {
     }
 
     fn apply_line(&mut self, mount_id: &str, mount_label: &str, raw: &str) {
+        // rclone 的多行错误正文（如 OpenResty 返回的 HTML 错误页）没有日志前缀，
+        // 单独一行包含 413 Request Entity Too Large，直接判定为永久失败，不再显示“等待重试”。
+        if raw.contains("413 Request Entity Too Large") {
+            if let Some((mid, file)) = self.pending_retry.take() {
+                if let Some(item) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| i.mount_id == mid && i.file == file && i.is_active())
+                {
+                    item.status = TransferStatus::Failed;
+                    item.paused = false;
+                    item.error = Some(
+                        "服务器拒绝上传：文件超过网盘服务器单次上传上限（HTTP 413 Request Entity Too Large），请联系网盘管理员调大上传大小限制"
+                            .to_string(),
+                    );
+                    item.speed.clear();
+                    item.eta.clear();
+                    if self.active_count() == 0 {
+                        self.aggregate = Aggregate::default();
+                        self.completed_offset = 0;
+                    }
+                    self.bump();
+                }
+            }
+            return;
+        }
         let Some((level, msg)) = split_log_line(raw) else {
             return;
         };
@@ -194,6 +224,7 @@ impl State {
             // rclone 会自动按指数退避重试上传（没有最大次数），这里保持任务活跃，仅记录重试提示
             let file = trim_file_prefix(&msg[..idx]);
             let note = msg[idx..].to_string();
+            self.pending_retry = Some((mount_id.to_string(), file.clone()));
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Queued;
                 item.error = Some(note);
@@ -691,6 +722,38 @@ mod tests {
             "2026/12/16 11:19:05 INFO  : dir/a.zip: Copied (new)",
         );
         assert_eq!(st.items[0].status, TransferStatus::Completed);
+        assert_eq!(st.active_count(), 0);
+    }
+
+    #[test]
+    fn marks_failed_on_http_413_error_page() {
+        let mut st = State::new();
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:20 INFO  : cf-probe-164m.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:20 ERROR : cf-probe-164m.bin: vfs cache: failed to upload try #3, will retry in 8s: vfs cache: failed to transfer file from cache to remote: unchunked simple update failed: <html>",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Queued);
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "<head><title>413 Request Entity Too Large</title></head>",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Failed);
+        assert_eq!(st.active_count(), 0);
+        assert!(st.items[0].error.as_deref().unwrap_or("").contains("413"));
+        // 之后 rclone 仍会继续重试并打印新的 ERROR 行，不应把已失败的任务重新标成活跃
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:28 ERROR : cf-probe-164m.bin: vfs cache: failed to upload try #4, will retry in 16s: vfs cache: failed to transfer file from cache to remote: unchunked simple update failed: <html>",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Failed);
         assert_eq!(st.active_count(), 0);
     }
 
