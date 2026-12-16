@@ -1554,7 +1554,7 @@ impl AppView {
             }
             self.transfer_window = None;
         }
-        let bounds = Bounds::centered(None, size(px(620.), px(560.)), cx);
+        let bounds = Bounds::centered(None, size(px(500.), px(400.)), cx);
         if let Ok(handle) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1562,10 +1562,10 @@ impl AppView {
                     title: Some("CloudFile · 文件上传".into()),
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(560.), px(480.))),
+                window_min_size: Some(size(px(440.), px(320.))),
                 ..Default::default()
             },
-            |_window, cx| cx.new(TransferView::new),
+            |window, cx| cx.new(|cx| TransferView::new(window, cx)),
         ) {
             self.transfer_window = Some(handle);
             cx.spawn(async move |_this, cx| {
@@ -1602,6 +1602,9 @@ impl AppView {
                     crate::transfers::TransferStatus::Failed => {
                         let reason = item.error.clone().unwrap_or_else(|| "未知错误".to_string());
                         self.status = Some((format!("上传失败：{}（{reason}）", item.file), false));
+                    }
+                    crate::transfers::TransferStatus::Cancelled => {
+                        self.status = Some((format!("已取消上传：{}", item.file), true));
                     }
                     _ => {}
                 }

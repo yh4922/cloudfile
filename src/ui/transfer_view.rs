@@ -89,23 +89,31 @@ fn badge(text: impl Into<String>, fg: u32, bg: u32, border: u32) -> Div {
         .child(text)
 }
 
+/// 成功 / 取消的任务在列表中短暂停留后自动清理
+const AUTO_CLEAN_GRACE: Duration = Duration::from_millis(1200);
+
 pub struct TransferView {
     snapshot: TransferSnapshot,
 }
 
 impl TransferView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &Window, cx: &mut Context<Self>) -> Self {
         let snapshot = transfers::snapshot();
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
+            transfers::tick_auto_cleanup(AUTO_CLEAN_GRACE);
             let snap = transfers::snapshot();
+            let close = snap.items.is_empty();
             let alive = this
-                .update(cx, |this, cx| {
+                .update_in(cx, |this, window, cx| {
                     if this.snapshot.version != snap.version {
                         this.snapshot = snap;
                         cx.notify();
+                    }
+                    if close {
+                        window.remove_window();
                     }
                 })
                 .is_ok();
@@ -374,8 +382,8 @@ impl TransferView {
             .flex()
             .flex_row()
             .items_start()
-            .gap(px(10.))
-            .p(px(12.))
+            .gap(px(9.))
+            .p(px(10.))
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(C_BORDER))
@@ -386,18 +394,18 @@ impl TransferView {
                     .items_center()
                     .justify_center()
                     .flex_none()
-                    .size(px(34.))
-                    .rounded(px(9.))
+                    .size(px(30.))
+                    .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(border))
                     .bg(rgb(bg))
-                    .child(icon(icon_name, 17., fg)),
+                    .child(icon(icon_name, 15., fg)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.))
+                    .gap(px(4.))
                     .flex_1()
                     .min_w(px(0.))
                     .child(
@@ -405,13 +413,13 @@ impl TransferView {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(7.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(rgb(C_FG))
                                     .child(item.file.clone()),
@@ -420,7 +428,7 @@ impl TransferView {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(11.))
                             .text_color(rgb(C_MUTED))
                             .child(detail),
                     )
@@ -429,7 +437,7 @@ impl TransferView {
                             .flex()
                             .flex_row()
                             .w_full()
-                            .h(px(6.))
+                            .h(px(5.))
                             .rounded(px(3.))
                             .bg(rgb(C_PLASTIC_DEEP))
                             .overflow_hidden()
@@ -461,9 +469,14 @@ impl TransferView {
         let active = snap.active;
         let agg = &snap.aggregate;
         let frac = Self::fraction(snap);
-        let has_finished = snap.items.iter().any(|i| !i.is_active());
+        let failed = snap
+            .items
+            .iter()
+            .filter(|i| i.status == TransferStatus::Failed)
+            .count();
+        let has_failed = failed > 0;
 
-        let mut content = div().flex().flex_col().gap(px(12.));
+        let mut content = div().flex().flex_col().gap(px(10.)).flex_1().min_h(px(0.));
 
         // 汇总栏
         let (summary_title, summary_detail, pct_text) = if active > 0 {
@@ -491,22 +504,36 @@ impl TransferView {
                     "等待".to_string()
                 },
             )
+        } else if failed > 0 {
+            (
+                format!("有 {failed} 个文件上传失败"),
+                "请查看下方失败原因，清除失败任务后窗口会自动关闭".to_string(),
+                String::new(),
+            )
         } else if snap.items.is_empty() {
             ("暂无上传任务".to_string(), String::new(), String::new())
         } else {
             (
-                "上传任务已结束".to_string(),
-                "可以关闭此窗口；有新文件上传时会自动重新弹出".to_string(),
+                "上传完成".to_string(),
+                "任务即将自动清理，窗口会自动关闭".to_string(),
                 String::new(),
             )
+        };
+
+        let (summary_icon, summary_fg, summary_bg, summary_border) = if active > 0 {
+            ("arrow-up-down", C_PRIMARY, C_PRIMARY_WASH, 0xc7d8fb)
+        } else if failed > 0 {
+            ("circle-alert", C_DANGER, C_DANGER_WASH, C_DANGER_BORDER)
+        } else {
+            ("check", C_ACCENT, C_ACCENT_WASH, C_ACCENT_BORDER)
         };
 
         let mut summary = div()
             .flex()
             .flex_col()
-            .gap(px(9.))
-            .p(px(14.))
-            .rounded(px(12.))
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(11.))
             .border_1()
             .border_color(rgb(C_BORDER))
             .bg(rgb(C_RAISED))
@@ -515,27 +542,19 @@ impl TransferView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(9.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_center()
                             .flex_none()
-                            .size(px(34.))
-                            .rounded(px(9.))
+                            .size(px(30.))
+                            .rounded(px(8.))
                             .border_1()
-                            .border_color(rgb(if active > 0 { 0xc7d8fb } else { C_BORDER }))
-                            .bg(rgb(if active > 0 {
-                                C_PRIMARY_WASH
-                            } else {
-                                C_PLASTIC
-                            }))
-                            .child(icon(
-                                if active > 0 { "arrow-up-down" } else { "check" },
-                                17.,
-                                if active > 0 { C_PRIMARY } else { C_ACCENT },
-                            )),
+                            .border_color(rgb(summary_border))
+                            .bg(rgb(summary_bg))
+                            .child(icon(summary_icon, 15., summary_fg)),
                     )
                     .child(
                         div()
@@ -546,14 +565,14 @@ impl TransferView {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(15.))
+                                    .text_size(px(14.))
                                     .font_weight(FontWeight(600.))
                                     .text_color(rgb(C_FG))
                                     .child(summary_title),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(px(11.))
                                     .text_color(rgb(C_MUTED))
                                     .child(summary_detail),
                             ),
@@ -568,15 +587,15 @@ impl TransferView {
                     .flex()
                     .flex_row()
                     .w_full()
-                    .h(px(8.))
-                    .rounded(px(4.))
+                    .h(px(6.))
+                    .rounded(px(3.))
                     .bg(rgb(C_PLASTIC_DEEP))
                     .overflow_hidden()
                     .child(
                         div()
                             .h_full()
                             .w(gpui::relative(frac.max(0.02)))
-                            .rounded(px(4.))
+                            .rounded(px(3.))
                             .bg(rgb(C_PRIMARY)),
                     ),
             );
@@ -597,10 +616,10 @@ impl TransferView {
                     .items_center()
                     .justify_center()
                     .gap(px(8.))
-                    .py(px(44.))
+                    .py(px(36.))
                     .text_color(rgb(C_MUTED))
-                    .text_size(px(12.))
-                    .child(icon("arrow-up-down", 28., C_MUTED))
+                    .text_size(px(11.))
+                    .child(icon("arrow-up-down", 24., C_MUTED))
                     .child("通过任意挂载盘复制或保存文件时，上传进度会显示在这里。"),
             );
         } else {
@@ -609,7 +628,7 @@ impl TransferView {
                     .id("transfer-list")
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(7.))
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
@@ -617,25 +636,31 @@ impl TransferView {
             );
         }
 
-        let mut footer =
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .flex_none()
-                .pt(px(4.))
-                .child(div().text_size(px(11.)).text_color(rgb(C_MUTED)).child(
-                    "暂停会暂停该挂载下的全部上传；取消会同时删除已生成或已上传的云端文件。",
-                ))
-                .child(div().flex_1());
-        if has_finished {
+        let mut footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .flex_none()
+            .pt(px(2.))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(C_MUTED))
+                    .child("取消会删除云端文件；成功或取消后自动清理，全部清理后窗口自动关闭。"),
+            )
+            .child(div().flex_1());
+        if has_failed {
             footer = footer.child(
-                button("transfer-clear-finished", "清除已结束", "normal").on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
+                button("transfer-clear-failed", "清除失败", "normal").on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| {
                         transfers::clear_finished();
                         this.snapshot = transfers::snapshot();
-                        cx.notify();
+                        if this.snapshot.items.is_empty() {
+                            window.remove_window();
+                        } else {
+                            cx.notify();
+                        }
                     },
                 )),
             );
@@ -676,10 +701,10 @@ impl Render for TransferView {
             .size_full()
             .bg(rgb(C_SURFACE))
             .text_color(rgb(C_FG))
-            .text_size(px(13.))
-            .px(px(18.))
-            .py(px(14.))
-            .gap(px(10.))
+            .text_size(px(12.))
+            .px(px(16.))
+            .py(px(12.))
+            .gap(px(8.))
             .child(
                 div()
                     .flex()
@@ -688,14 +713,14 @@ impl Render for TransferView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(16.))
                             .font_weight(FontWeight(600.))
                             .text_color(rgb(C_FG))
                             .child("文件上传"),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(11.))
                             .text_color(rgb(C_MUTED))
                             .child("CloudFile · 后台上传进度"),
                     ),

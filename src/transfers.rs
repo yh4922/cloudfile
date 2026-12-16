@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const MAX_ITEMS: usize = 40;
 
@@ -80,6 +81,9 @@ struct State {
     completed_offset: u64,
     /// 最近一次重试错误对应的 (挂载 id, 文件)，用于关联 rclone 多行错误正文（如 HTTP 413）
     pending_retry: Option<(String, String)>,
+    /// 自动清理已完成/已取消任务的截止时间与对应条目，用于成功后短暂展示再清理
+    auto_clean_deadline: Option<Instant>,
+    auto_clean_ids: Vec<u64>,
     next_id: u64,
     version: u64,
 }
@@ -91,6 +95,8 @@ impl State {
             aggregate: Aggregate::default(),
             completed_offset: 0,
             pending_retry: None,
+            auto_clean_deadline: None,
+            auto_clean_ids: Vec::new(),
             next_id: 1,
             version: 1,
         }
@@ -135,35 +141,44 @@ impl State {
             .find(|i| i.mount_id == mount_id && i.file == file && i.is_active())
     }
 
+    fn fail_for_413(&mut self, mount_id: &str, file: &str) {
+        let mut changed = false;
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|i| i.mount_id == mount_id && i.file == file && i.is_active())
+        {
+            item.status = TransferStatus::Failed;
+            item.paused = false;
+            item.error = Some(
+                "服务器拒绝上传：文件超过网盘服务器单次上传上限（HTTP 413 Request Entity Too Large），请联系网盘管理员调大上传大小限制"
+                    .to_string(),
+            );
+            item.speed.clear();
+            item.eta.clear();
+            changed = true;
+        }
+        if changed {
+            if self.active_count() == 0 {
+                self.aggregate = Aggregate::default();
+                self.completed_offset = 0;
+            }
+            self.bump();
+        }
+    }
+
     fn apply_line(&mut self, mount_id: &str, mount_label: &str, raw: &str) {
-        // rclone 的多行错误正文（如 OpenResty 返回的 HTML 错误页）没有日志前缀，
-        // 单独一行包含 413 Request Entity Too Large，直接判定为永久失败，不再显示“等待重试”。
-        if raw.contains("413 Request Entity Too Large") {
-            if let Some((mid, file)) = self.pending_retry.take() {
-                if let Some(item) = self
-                    .items
-                    .iter_mut()
-                    .rev()
-                    .find(|i| i.mount_id == mid && i.file == file && i.is_active())
-                {
-                    item.status = TransferStatus::Failed;
-                    item.paused = false;
-                    item.error = Some(
-                        "服务器拒绝上传：文件超过网盘服务器单次上传上限（HTTP 413 Request Entity Too Large），请联系网盘管理员调大上传大小限制"
-                            .to_string(),
-                    );
-                    item.speed.clear();
-                    item.eta.clear();
-                    if self.active_count() == 0 {
-                        self.aggregate = Aggregate::default();
-                        self.completed_offset = 0;
+        let Some((level, msg)) = split_log_line(raw) else {
+            // rclone 的多行错误正文（如 OpenResty 返回的 HTML 错误页）没有日志前缀，
+            // 单独一行包含 413 Request Entity Too Large，直接判定为永久失败，不再显示“等待重试”。
+            if is_413_message(raw) {
+                if let Some((mid, file)) = self.pending_retry.take() {
+                    if mid == mount_id {
+                        self.fail_for_413(&mid, &file);
                     }
-                    self.bump();
                 }
             }
-            return;
-        }
-        let Some((level, msg)) = split_log_line(raw) else {
             return;
         };
 
@@ -224,6 +239,12 @@ impl State {
             // rclone 会自动按指数退避重试上传（没有最大次数），这里保持任务活跃，仅记录重试提示
             let file = trim_file_prefix(&msg[..idx]);
             let note = msg[idx..].to_string();
+            if is_413_message(&note) {
+                // 413 是服务器永久拒绝，不再按“等待重试”处理
+                self.pending_retry = None;
+                self.fail_for_413(mount_id, &file);
+                return;
+            }
             self.pending_retry = Some((mount_id.to_string(), file.clone()));
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Queued;
@@ -450,9 +471,59 @@ impl State {
         }
     }
 
+    /// 自动清理已完成（成功）与已取消的任务；失败任务保留等待手动清理。
+    /// 返回 true 表示发生了清理。
+    fn tick_auto_cleanup(&mut self, grace: Duration) -> bool {
+        let ids: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.status,
+                    TransferStatus::Completed | TransferStatus::Cancelled
+                )
+            })
+            .map(|i| i.id)
+            .collect();
+        if ids.is_empty() {
+            self.auto_clean_deadline = None;
+            self.auto_clean_ids.clear();
+            return false;
+        }
+        let now = Instant::now();
+        if self.auto_clean_ids != ids || self.auto_clean_deadline.is_none() {
+            self.auto_clean_ids = ids;
+            self.auto_clean_deadline = Some(now + grace);
+            return false;
+        }
+        if self
+            .auto_clean_deadline
+            .map(|deadline| now >= deadline)
+            .unwrap_or(false)
+        {
+            self.items.retain(|i| {
+                !matches!(
+                    i.status,
+                    TransferStatus::Completed | TransferStatus::Cancelled
+                )
+            });
+            self.auto_clean_deadline = None;
+            self.auto_clean_ids.clear();
+            if self.active_count() == 0 {
+                self.aggregate = Aggregate::default();
+                self.completed_offset = 0;
+            }
+            self.bump();
+            return true;
+        }
+        false
+    }
+
     fn clear_finished(&mut self) {
         let before = self.items.len();
         self.items.retain(|i| i.is_active());
+        self.auto_clean_deadline = None;
+        self.auto_clean_ids.clear();
         if self.items.len() != before {
             self.bump();
         }
@@ -526,6 +597,14 @@ pub fn mark_cancelled(mount_id: &str, file: &str) {
 pub fn clear_finished() {
     if let Ok(mut st) = state().lock() {
         st.clear_finished();
+    }
+}
+
+/// 自动清理已完成/已取消任务（保留失败任务）。需要定期调用。
+pub fn tick_auto_cleanup(grace: Duration) -> bool {
+    match state().lock() {
+        Ok(mut st) => st.tick_auto_cleanup(grace),
+        Err(p) => p.into_inner().tick_auto_cleanup(grace),
     }
 }
 
@@ -627,6 +706,18 @@ fn parse_stats(msg: &str) -> Option<Aggregate> {
         speed,
         eta,
     })
+}
+
+/// 判断错误文本是否表示 HTTP 413（不同服务器/Go 版本的 reason phrase 可能不同）。
+fn is_413_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("413 request entity too large")
+        || lower.contains("413 content too large")
+        || lower.contains("413 payload too large")
+        || lower.contains("413 entity too large")
+        || lower.contains("failed: 413")
+        || lower.contains("status 413")
+        || lower.contains("code 413")
 }
 
 fn parse_size(input: &str) -> Option<u64> {
@@ -758,6 +849,36 @@ mod tests {
     }
 
     #[test]
+    fn marks_failed_when_413_is_inline_in_retry_line() {
+        let mut st = State::new();
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:20 INFO  : fail413.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:21 ERROR : fail413.bin: vfs cache: failed to upload try #1, will retry in 2s: vfs cache: failed to transfer file from cache to remote: unchunked simple update failed: 413 Request Entity Too Large",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Failed);
+        assert_eq!(st.active_count(), 0);
+
+        let mut st2 = State::new();
+        st2.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:20 INFO  : fail413.bin: vfs cache: queuing for upload in 1s",
+        );
+        st2.apply_line(
+            "m",
+            "公司网盘CS",
+            "2026/12/16 21:28:21 ERROR : fail413.bin: vfs cache: failed to upload try #1, will retry in 2s: vfs cache: failed to transfer file from cache to remote: unchunked simple update failed: 413 Content Too Large",
+        );
+        assert_eq!(st2.items[0].status, TransferStatus::Failed);
+    }
+
+    #[test]
     fn pause_and_cancel() {
         let mut st = State::new();
         st.apply_line(
@@ -772,6 +893,57 @@ mod tests {
         st.mark_cancelled("m1", "a.bin");
         assert_eq!(st.items[0].status, TransferStatus::Cancelled);
         assert_eq!(st.active_count(), 0);
+    }
+
+    #[test]
+    fn auto_cleans_completed_and_cancelled_but_keeps_failed() {
+        let mut st = State::new();
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:00 INFO  : ok.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:01 INFO  : bad.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.apply_line("m", "m", "2026/12/16 11:19:02 INFO  : ok.bin: Copied (new)");
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:03 ERROR : bad.bin: vfs cache: failed to upload try #1, will retry in 1s: <html>",
+        );
+        st.apply_line("m", "m", "<title>413 Request Entity Too Large</title>");
+        assert_eq!(st.items.len(), 2);
+        assert_eq!(st.items[1].status, TransferStatus::Failed);
+
+        // 第一次 tick 设定清理时间，第二次到达期限后清理成功/取消任务
+        st.tick_auto_cleanup(Duration::ZERO);
+        assert_eq!(st.items.len(), 2);
+        assert!(st.tick_auto_cleanup(Duration::ZERO));
+        assert_eq!(st.items.len(), 1);
+        assert_eq!(st.items[0].file, "bad.bin");
+        assert_eq!(st.items[0].status, TransferStatus::Failed);
+
+        // 失败的保留到手动清除
+        st.clear_finished();
+        assert!(st.items.is_empty());
+    }
+
+    #[test]
+    fn auto_cleans_cancelled_uploads() {
+        let mut st = State::new();
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:00 INFO  : a.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.mark_cancelled("m", "a.bin");
+        assert_eq!(st.items[0].status, TransferStatus::Cancelled);
+        st.tick_auto_cleanup(Duration::ZERO);
+        assert!(st.tick_auto_cleanup(Duration::ZERO));
+        assert!(st.items.is_empty());
     }
 
     #[test]
