@@ -467,6 +467,9 @@ pub fn mount(
         if spec.prefs.drive_type == crate::config::DriveType::Network {
             cmd.arg("--network-mode");
         }
+        // WinFsp 默认卷文件系统名为 FUSE-rclone，资源管理器会把它当作 FAT32，
+        // 从而在复制较大文件时误报“无法存放超过 4 GB 的文件”。将卷名报告为 NTFS 以走 NTFS 逻辑。
+        cmd.arg("--fuse-flag").arg("--ExactFileSystemName=NTFS");
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd.stdin(Stdio::null())
