@@ -618,6 +618,7 @@ struct WizardState {
     drive_type: DriveType,
     win_drive: Option<String>,
     mac_path: Entity<TextInput>,
+    label_input: Entity<TextInput>,
     busy: bool,
 }
 
@@ -752,6 +753,7 @@ impl AppView {
             i
         });
         let mac_path = cx.new(|cx| TextInput::new(cx, "留空则使用默认路径", false));
+        let label_input = cx.new(|cx| TextInput::new(cx, "留空使用默认名称", false));
         let dir_jump = cx.new(|cx| TextInput::new(cx, "输入字母定位文件夹…", false));
         let dir_jump_sub = cx.observe(&dir_jump, |this, _input, cx| {
             this.on_dir_jump_changed(cx);
@@ -795,6 +797,7 @@ impl AppView {
                 drive_type: default_drive_type,
                 win_drive: None,
                 mac_path,
+                label_input,
                 busy: false,
             },
             mac_root_input,
@@ -994,6 +997,9 @@ impl AppView {
         self.wizard.drive_type = s.default_drive_type;
         self.wizard.win_drive = None;
         self.wizard.mac_path.update(cx, |i, cx| i.set_value("", cx));
+        self.wizard
+            .label_input
+            .update(cx, |i, cx| i.set_value("", cx));
         self.clear_dir_jump(cx);
         self.dir_scroll.set_offset(point(px(0.), px(0.)));
     }
@@ -1289,6 +1295,9 @@ impl AppView {
         self.wizard
             .mac_path
             .update(cx, |i, cx| i.set_value(&mac, cx));
+        self.wizard
+            .label_input
+            .update(cx, |i, cx| i.set_value(&spec.label, cx));
         self.wizard.step = 2;
         self.screen = Screen::MountWizard;
         self.status = None;
@@ -1308,7 +1317,13 @@ impl AppView {
             self.set_status(false, "所选云存储不存在", cx);
             return;
         };
-        let label = mounts::make_label(&conn.name, &self.wizard.sub);
+        let auto_label = mounts::make_label(&conn.name, &self.wizard.sub);
+        let custom_label = self.wizard.label_input.read(cx).value().trim().to_string();
+        let label = if custom_label.is_empty() {
+            auto_label
+        } else {
+            custom_label
+        };
         let mac_path = self.wizard.mac_path.read(cx).value().trim().to_string();
         let prefs = MountPrefs {
             read_only: self.wizard.read_only,
@@ -3954,7 +3969,13 @@ impl AppView {
             self.wizard.step = 0;
             return self.render_wizard_storage(cx);
         };
-        let label = mounts::make_label(&conn.name, &self.wizard.sub);
+        let auto_label = mounts::make_label(&conn.name, &self.wizard.sub);
+        let custom_label = self.wizard.label_input.read(cx).value().trim().to_string();
+        let label = if custom_label.is_empty() {
+            auto_label.clone()
+        } else {
+            custom_label
+        };
 
         // 概要
         let summary = panel().bg(rgb(C_PLASTIC)).child(
@@ -4003,8 +4024,24 @@ impl AppView {
         // 挂载位置
         let mut options = panel()
             .mt(px(12.))
-            .child(legend("挂载位置", C_MUTED))
-            .child(div().flex().flex_col().gap(px(12.)).mt(px(10.)));
+            .child(legend("挂载名称与位置", C_MUTED))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .mt(px(10.))
+                    .child(labeled("挂载名称", &self.wizard.label_input))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(C_MUTED))
+                            .child(format!(
+                            "用于挂载列表、Windows 卷标和 macOS 默认路径；留空时使用：{auto_label}"
+                        )),
+                    ),
+            )
+            .child(div().flex().flex_col().gap(px(12.)).mt(px(12.)));
 
         #[cfg(windows)]
         {
