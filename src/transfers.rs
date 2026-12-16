@@ -5,7 +5,7 @@
 //! `Copied (new)` / `upload succeeded / failed` 以及 `--stats-one-line`
 //! 的进度行转成可见的传输列表，并支持按挂载暂停/取消。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -77,8 +77,10 @@ pub struct TransferSnapshot {
 struct State {
     items: VecDeque<TransferItem>,
     aggregate: Aggregate,
-    /// 本轮上传中已完成的文件字节数（rclone 统计是累计值，需要扣除）
-    completed_offset: u64,
+    /// 每个挂载本轮上传中已完成文件的字节数（rclone 的统计是进程累计值，需要扣除）
+    completed_offsets: HashMap<String, u64>,
+    /// 每个挂载当前正在上传的剩余进度（rclone 每秒输出的 NOTICE 统计按挂载隔离）
+    mount_stats: HashMap<String, Aggregate>,
     /// 最近一次重试错误对应的 (挂载 id, 文件)，用于关联 rclone 多行错误正文（如 HTTP 413）
     pending_retry: Option<(String, String)>,
     /// 自动清理已完成/已取消任务的截止时间与对应条目，用于成功后短暂展示再清理
@@ -93,7 +95,8 @@ impl State {
         Self {
             items: VecDeque::new(),
             aggregate: Aggregate::default(),
-            completed_offset: 0,
+            completed_offsets: HashMap::new(),
+            mount_stats: HashMap::new(),
             pending_retry: None,
             auto_clean_deadline: None,
             auto_clean_ids: Vec::new(),
@@ -116,6 +119,55 @@ impl State {
             .filter(|i| i.is_active())
             .map(|i| i.id)
             .collect()
+    }
+
+    fn active_ids_for_mount(&self, mount_id: &str) -> Vec<u64> {
+        self.items
+            .iter()
+            .filter(|i| i.mount_id == mount_id && i.is_active())
+            .map(|i| i.id)
+            .collect()
+    }
+
+    /// 清理某个挂载不再有活跃任务时的统计状态。
+    fn clear_mount_if_idle(&mut self, mount_id: &str) {
+        if self.active_ids_for_mount(mount_id).is_empty() {
+            self.completed_offsets.remove(mount_id);
+            self.mount_stats.remove(mount_id);
+        }
+    }
+
+    /// 根据各挂载当前进度重新汇总全局进度（避免把空闲挂载的 0 B/s 统计混进来）。
+    fn recompute_aggregate(&mut self) {
+        let mut done = 0u64;
+        let mut total = 0u64;
+        let mut speed = String::new();
+        let mut eta = String::new();
+        for (mount_id, stats) in &self.mount_stats {
+            if self.active_ids_for_mount(mount_id).is_empty() {
+                continue;
+            }
+            done = done.saturating_add(stats.done_bytes);
+            total = total.saturating_add(stats.total_bytes);
+            if speed.is_empty() && !stats.speed.is_empty() {
+                speed = stats.speed.clone();
+                eta = stats.eta.clone();
+            } else if eta.is_empty() && !stats.eta.is_empty() {
+                eta = stats.eta.clone();
+            }
+        }
+        let percent = if total > 0 {
+            Some((done as f32 / total as f32) * 100.0)
+        } else {
+            None
+        };
+        self.aggregate = Aggregate {
+            done_bytes: done,
+            total_bytes: total,
+            percent,
+            speed,
+            eta,
+        };
     }
 
     fn trim(&mut self) {
@@ -160,10 +212,8 @@ impl State {
             changed = true;
         }
         if changed {
-            if self.active_count() == 0 {
-                self.aggregate = Aggregate::default();
-                self.completed_offset = 0;
-            }
+            self.clear_mount_if_idle(mount_id);
+            self.recompute_aggregate();
             self.bump();
         }
     }
@@ -184,7 +234,7 @@ impl State {
 
         if level == "NOTICE" {
             if let Some(agg) = parse_stats(&msg) {
-                self.apply_stats(agg);
+                self.apply_stats(mount_id, agg);
             }
             return;
         }
@@ -211,9 +261,12 @@ impl State {
                     .iter()
                     .any(|i| i.mount_id == mount_id && i.paused && i.is_active());
                 let known_size = crate::mounts::cached_file_size(mount_id, &file);
-                if self.active_count() == 0 {
-                    self.aggregate = Aggregate::default();
-                    self.completed_offset = 0;
+                if self.active_ids_for_mount(mount_id).is_empty() {
+                    self.completed_offsets.remove(mount_id);
+                    self.mount_stats.remove(mount_id);
+                    if self.active_count() == 0 {
+                        self.aggregate = Aggregate::default();
+                    }
                 }
                 self.items.push_back(TransferItem {
                     id,
@@ -262,53 +315,67 @@ impl State {
                 .next()
                 .map(trim_file_prefix)
                 .unwrap_or_default();
-            let agg_total = self.aggregate.total_bytes;
-            let offset = self.completed_offset;
+            let mount_total = self
+                .mount_stats
+                .get(mount_id)
+                .map(|a| a.total_bytes)
+                .unwrap_or(0);
+            let offset = *self.completed_offsets.get(mount_id).unwrap_or(&0);
             let mut finished_size = 0u64;
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
                 item.paused = false;
                 item.percent = Some(100.0);
                 if item.total_bytes == 0 {
-                    item.total_bytes = agg_total.saturating_sub(offset);
+                    item.total_bytes = mount_total.saturating_sub(offset);
                 }
                 item.done_bytes = item.total_bytes.max(item.done_bytes);
                 item.error = None;
                 finished_size = item.total_bytes;
             }
-            if self.active_count() == 0 {
-                self.aggregate = Aggregate::default();
-                self.completed_offset = 0;
+            if self.active_ids_for_mount(mount_id).is_empty() {
+                self.completed_offsets.remove(mount_id);
+                self.mount_stats.remove(mount_id);
             } else {
-                self.completed_offset = self.completed_offset.saturating_add(finished_size);
+                let new_offset = offset.saturating_add(finished_size);
+                self.completed_offsets
+                    .insert(mount_id.to_string(), new_offset);
             }
+            self.recompute_aggregate();
             self.bump();
             return;
         }
 
         if let Some(idx) = msg.find("Copied (") {
             let file = trim_file_prefix(&msg[..idx]);
-            let agg_total = self.aggregate.total_bytes;
-            let offset = self.completed_offset;
+            let mount_total = self
+                .mount_stats
+                .get(mount_id)
+                .map(|a| a.total_bytes)
+                .unwrap_or(0);
+            let offset = *self.completed_offsets.get(mount_id).unwrap_or(&0);
             let mut finished_size = 0u64;
             if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
                 item.paused = false;
                 item.percent = Some(100.0);
-                if item.total_bytes == 0 && agg_total > offset {
-                    item.total_bytes = agg_total - offset;
+                if item.total_bytes == 0 && mount_total > offset {
+                    item.total_bytes = mount_total - offset;
                     item.done_bytes = item.total_bytes;
                 }
                 item.done_bytes = item.total_bytes.max(item.done_bytes);
                 item.error = None;
                 finished_size = item.total_bytes;
             }
-            if self.active_count() == 0 {
-                self.aggregate = Aggregate::default();
-                self.completed_offset = 0;
+            if self.active_ids_for_mount(mount_id).is_empty() {
+                self.completed_offsets.remove(mount_id);
+                self.mount_stats.remove(mount_id);
             } else {
-                self.completed_offset = self.completed_offset.saturating_add(finished_size);
+                let new_offset = offset.saturating_add(finished_size);
+                self.completed_offsets
+                    .insert(mount_id.to_string(), new_offset);
             }
+            self.recompute_aggregate();
             self.bump();
             return;
         }
@@ -330,9 +397,8 @@ impl State {
                 item.speed.clear();
                 item.eta.clear();
             }
-            if self.active_count() == 0 {
-                self.aggregate = Aggregate::default();
-            }
+            self.clear_mount_if_idle(mount_id);
+            self.recompute_aggregate();
             self.bump();
             return;
         }
@@ -350,23 +416,25 @@ impl State {
         }
     }
 
-    fn apply_stats(&mut self, agg: Aggregate) {
-        let active_ids = self.active_ids();
+    fn apply_stats(&mut self, mount_id: &str, agg: Aggregate) {
+        // 只处理属于当前挂载的统计行。多挂载同时运行时，空闲挂载每秒也会输出
+        // `0 B / 0 B, -, 0 B/s`，若不按挂载隔离会把正在上传的进度和速度反复清零。
+        let active_ids = self.active_ids_for_mount(mount_id);
         if active_ids.is_empty() {
             return;
         }
-        // rclone 的统计是会话累计值（包含已完成文件），换算成本轮活跃任务的进度
-        let offset = self.completed_offset;
+        // rclone 的统计是该挂载进程的累计值（包含已完成文件），换算成本轮活跃任务的进度
+        let offset = *self.completed_offsets.get(mount_id).unwrap_or(&0);
         let active_known_total: u64 = self
             .items
             .iter()
-            .filter(|i| i.is_active())
+            .filter(|i| i.mount_id == mount_id && i.is_active())
             .map(|i| i.total_bytes)
             .sum();
         let all_known = self
             .items
             .iter()
-            .filter(|i| i.is_active())
+            .filter(|i| i.mount_id == mount_id && i.is_active())
             .all(|i| i.total_bytes > 0);
         let remaining_total = if all_known && active_known_total > 0 {
             active_known_total
@@ -385,23 +453,35 @@ impl State {
             speed: agg.speed.clone(),
             eta: agg.eta.clone(),
         };
-        let changed = self.aggregate != converted;
-        self.aggregate = converted.clone();
+        let previous_stats = self.mount_stats.get(mount_id).cloned();
+        let previous_aggregate = self.aggregate.clone();
+        let mut changed = previous_stats.as_ref() != Some(&converted);
+        self.mount_stats
+            .insert(mount_id.to_string(), converted.clone());
         if active_ids.len() == 1 {
             if let Some(item) = self.items.iter_mut().find(|i| i.id == active_ids[0]) {
                 if item.status == TransferStatus::Queued
                     && (converted.done_bytes > 0 || converted.total_bytes > 0)
                 {
                     item.status = TransferStatus::Uploading;
+                    changed = true;
                 }
                 if converted.total_bytes > 0 {
-                    item.status = TransferStatus::Uploading;
                     if item.total_bytes == 0 {
                         item.total_bytes = converted.total_bytes;
                     }
-                    item.done_bytes = converted.done_bytes.min(item.total_bytes);
-                    item.percent =
-                        Some((item.done_bytes as f32 / item.total_bytes.max(1) as f32) * 100.0);
+                    let done = converted.done_bytes.min(item.total_bytes);
+                    let percent = Some((done as f32 / item.total_bytes.max(1) as f32) * 100.0);
+                    if item.done_bytes != done
+                        || item.percent != percent
+                        || item.speed != converted.speed
+                        || item.eta != converted.eta
+                    {
+                        changed = true;
+                    }
+                    item.status = TransferStatus::Uploading;
+                    item.done_bytes = done;
+                    item.percent = percent;
                     item.speed = converted.speed.clone();
                     item.eta = converted.eta.clone();
                 }
@@ -412,11 +492,19 @@ impl State {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                     if converted.done_bytes > 0 && item.status == TransferStatus::Queued {
                         item.status = TransferStatus::Uploading;
+                        changed = true;
+                    }
+                    if item.speed != converted.speed || item.eta != converted.eta {
+                        changed = true;
                     }
                     item.speed = converted.speed.clone();
                     item.eta = converted.eta.clone();
                 }
             }
+        }
+        self.recompute_aggregate();
+        if self.aggregate != previous_aggregate {
+            changed = true;
         }
         if changed {
             self.bump();
@@ -435,10 +523,9 @@ impl State {
                 changed = true;
             }
         }
-        if self.active_count() == 0 {
-            self.aggregate = Aggregate::default();
-            self.completed_offset = 0;
-        }
+        self.completed_offsets.remove(mount_id);
+        self.mount_stats.remove(mount_id);
+        self.recompute_aggregate();
         if changed {
             self.bump();
         }
@@ -466,9 +553,8 @@ impl State {
             item.eta.clear();
             self.bump();
         }
-        if self.active_count() == 0 {
-            self.aggregate = Aggregate::default();
-        }
+        self.clear_mount_if_idle(mount_id);
+        self.recompute_aggregate();
     }
 
     /// 自动清理已完成（成功）与已取消的任务；失败任务保留等待手动清理。
@@ -510,8 +596,11 @@ impl State {
             self.auto_clean_deadline = None;
             self.auto_clean_ids.clear();
             if self.active_count() == 0 {
+                self.mount_stats.clear();
+                self.completed_offsets.clear();
                 self.aggregate = Aggregate::default();
-                self.completed_offset = 0;
+            } else {
+                self.recompute_aggregate();
             }
             self.bump();
             return true;
@@ -524,6 +613,23 @@ impl State {
         self.items.retain(|i| i.is_active());
         self.auto_clean_deadline = None;
         self.auto_clean_ids.clear();
+        if self.active_count() == 0 {
+            self.mount_stats.clear();
+            self.completed_offsets.clear();
+            self.aggregate = Aggregate::default();
+        } else {
+            let stale: Vec<String> = self
+                .mount_stats
+                .keys()
+                .filter(|m| self.active_ids_for_mount(m).is_empty())
+                .cloned()
+                .collect();
+            for m in stale {
+                self.mount_stats.remove(&m);
+                self.completed_offsets.remove(&m);
+            }
+            self.recompute_aggregate();
+        }
         if self.items.len() != before {
             self.bump();
         }
@@ -893,6 +999,42 @@ mod tests {
         st.mark_cancelled("m1", "a.bin");
         assert_eq!(st.items[0].status, TransferStatus::Cancelled);
         assert_eq!(st.active_count(), 0);
+    }
+
+    #[test]
+    fn idle_mount_stats_do_not_reset_active_upload() {
+        let mut st = State::new();
+        st.apply_line(
+            "a",
+            "SFTP挂载",
+            "2026/12/16 11:19:00 INFO  : big.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.apply_line(
+            "a",
+            "SFTP挂载",
+            "2026/12/16 11:19:05 NOTICE:   36.215 MiB / 40 MiB, 91%, 1.2 MiB/s, ETA 3s",
+        );
+        assert_eq!(st.items[0].status, TransferStatus::Uploading);
+        let done_before = st.items[0].done_bytes;
+        let speed_before = st.items[0].speed.clone();
+        assert_eq!(speed_before, "1.2 MiB/s");
+        assert_eq!(st.aggregate.speed, "1.2 MiB/s");
+
+        // 另一个已挂载但空闲的挂载每秒也会输出 0 B/s 统计，不能覆盖正在上传的任务
+        st.apply_line(
+            "b",
+            "S3挂载",
+            "2026/12/16 11:19:05 NOTICE:   0 B / 0 B, -, 0 B/s, ETA -",
+        );
+        st.apply_line(
+            "c",
+            "WebDAV挂载",
+            "2026/12/16 11:19:05 NOTICE:   0 B / 0 B, -, 0 B/s, ETA -",
+        );
+        assert_eq!(st.items[0].done_bytes, done_before);
+        assert_eq!(st.items[0].speed, speed_before);
+        assert_eq!(st.aggregate.speed, "1.2 MiB/s");
+        assert!(st.aggregate.done_bytes > 0);
     }
 
     #[test]
