@@ -4306,7 +4306,11 @@ impl AppView {
                 .child(legend("缓存模式", C_MUTED))
                 .child(cache_row)
                 .child(div().text_size(px(11.)).text_color(rgb(C_MUTED)).child(
-                    "Full：读写都走本地缓存，兼容性最好（推荐）；Minimal：仅对读写打开的文件使用缓存，节省磁盘空间。文件写入本地缓存后会在后台自动上传，上传进度由 CloudFile 系统上传进度窗口显示。",
+                    if self.wizard.cache == CacheMode::Off {
+                        "直接上传：写入直接传到云端，资源管理器复制进度条会一直显示到上传完成；但不支持覆盖已有文件、随机写等操作，复制 .exe 等文件可能失败，仅建议用于只读/新增小文件场景。"
+                    } else {
+                        "Full（推荐）：读写都走本地缓存，兼容性最好；Minimal：仅对读写打开的文件使用缓存，节省磁盘空间。文件写入本地缓存后会在后台自动上传，上传进度由 CloudFile 系统上传进度窗口显示。"
+                    },
                 )),
         );
 

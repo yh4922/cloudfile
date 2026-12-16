@@ -94,11 +94,11 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    pub const ALL: [CacheMode; 2] = [CacheMode::Minimal, CacheMode::Full];
+    pub const ALL: [CacheMode; 3] = [CacheMode::Full, CacheMode::Minimal, CacheMode::Off];
 
     pub fn rclone_value(&self) -> &'static str {
         match self {
-            CacheMode::Off => "full",
+            CacheMode::Off => "off",
             CacheMode::Minimal => "minimal",
             CacheMode::Full => "full",
         }
@@ -106,18 +106,9 @@ impl CacheMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            CacheMode::Off => "Full",
+            CacheMode::Off => "直接上传",
             CacheMode::Minimal => "Minimal",
             CacheMode::Full => "Full",
-        }
-    }
-
-    /// rclone 的 off 模式不支持随机写、截断等操作，资源管理器复制可执行文件等会失败，
-    /// 旧配置中的 off 统一迁移为 Full。
-    pub fn normalized(self) -> Self {
-        match self {
-            CacheMode::Off => CacheMode::Full,
-            other => other,
         }
     }
 
@@ -332,7 +323,76 @@ pub fn ensure_data_dir() -> std::io::Result<PathBuf> {
     if !conf.exists() {
         let _ = fs::write(&conf, "");
     }
+    migrate_legacy_cache_modes(&dir);
     Ok(dir)
+}
+
+/// 一次性迁移：早期版本默认使用 rclone off（直接上传），复制可执行文件等随机写操作会失败。
+/// 首次运行新版本时把已有的 Off 统一改为 Full；之后用户手动再选“直接上传”会保留。
+fn migrate_legacy_cache_modes(dir: &std::path::Path) {
+    let marker = dir.join("cache-mode-v2.migrated");
+    if marker.exists() {
+        return;
+    }
+    fn migrate_off(container: &mut serde_json::Value) -> bool {
+        if container.get("cache_mode").and_then(|v| v.as_str()) == Some("Off") {
+            container["cache_mode"] = serde_json::Value::String("Full".into());
+            true
+        } else {
+            false
+        }
+    }
+
+    // config.json：connections[].mount.cache_mode 与 settings.default_cache
+    if let Ok(text) = fs::read_to_string(dir.join("config.json")) {
+        if let Ok(mut value) =
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        {
+            let mut changed = false;
+            if let Some(connections) = value.get_mut("connections").and_then(|v| v.as_array_mut()) {
+                for item in connections {
+                    if let Some(mount) = item.get_mut("mount") {
+                        changed |= migrate_off(mount);
+                    }
+                }
+            }
+            if let Some(settings) = value.get_mut("settings").and_then(|v| v.as_object_mut()) {
+                if settings.get("default_cache").and_then(|v| v.as_str()) == Some("Off") {
+                    settings.insert(
+                        "default_cache".into(),
+                        serde_json::Value::String("Full".into()),
+                    );
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Ok(text) = serde_json::to_string_pretty(&value) {
+                    let _ = fs::write(dir.join("config.json"), text);
+                }
+            }
+        }
+    }
+    // mounts.json：[ { prefs: { cache_mode } } ]
+    if let Ok(text) = fs::read_to_string(dir.join("mounts.json")) {
+        if let Ok(mut value) =
+            serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        {
+            let mut changed = false;
+            if let Some(items) = value.as_array_mut() {
+                for item in items {
+                    if let Some(prefs) = item.get_mut("prefs") {
+                        changed |= migrate_off(prefs);
+                    }
+                }
+            }
+            if changed {
+                if let Ok(text) = serde_json::to_string_pretty(&value) {
+                    let _ = fs::write(dir.join("mounts.json"), text);
+                }
+            }
+        }
+    }
+    let _ = fs::write(&marker, "1");
 }
 
 impl AppConfig {
@@ -341,10 +401,7 @@ impl AppConfig {
         match fs::read_to_string(&path) {
             Ok(text) => {
                 match serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}')) {
-                    Ok(mut cfg) => {
-                        cfg.normalize();
-                        cfg
-                    }
+                    Ok(cfg) => cfg,
                     Err(err) => {
                         crate::logbus::push(
                             "system",
@@ -372,14 +429,6 @@ impl AppConfig {
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
-    }
-
-    /// 迁移旧配置：off 缓存模式统一改为 Full。
-    pub fn normalize(&mut self) {
-        for conn in &mut self.connections {
-            conn.mount.cache_mode = conn.mount.cache_mode.normalized();
-        }
-        self.settings.default_cache = self.settings.default_cache.normalized();
     }
 
     pub fn connection_mut(&mut self, id: &str) -> Option<&mut Connection> {
