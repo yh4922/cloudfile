@@ -199,6 +199,7 @@ fn run_tests() -> Result<(), String> {
             mac_path: None,
         },
         target: None,
+        auto_mount: true,
     };
     let target = mounts::mount(&spec, &conn, &secret, &Settings::default())?;
     println!("[4] 挂载 OK -> {target}");

@@ -164,6 +164,38 @@ fn key_icon(
         .child(label)
 }
 
+/// 禁用的次要按钮（灰显、默认光标），用于运行中的挂载不可编辑等场景。
+fn key_disabled(
+    id: impl Into<SharedString>,
+    label: impl Into<String>,
+    small: bool,
+) -> Stateful<Div> {
+    let label: SharedString = label.into().into();
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .h(px(if small { 30. } else { 36. }))
+        .px(px(if small { 10. } else { 14. }))
+        .rounded(px(if small { 6. } else { 8. }))
+        .bg(rgb(C_RAISED))
+        .border_1()
+        .border_color(rgb(C_BORDER))
+        .text_color(rgb(C_CONTROL))
+        .text_size(px(if small { 12. } else { 13. }))
+        .font_family(if cfg!(windows) {
+            "Segoe UI"
+        } else {
+            "Helvetica Neue"
+        })
+        .font_weight(FontWeight(600.))
+        .cursor_default()
+        .child(label)
+}
+
 fn key_icon_right(
     id: impl Into<SharedString>,
     icon: &'static str,
@@ -778,7 +810,11 @@ impl AppView {
         let default_cache = config.settings.default_cache;
         let default_drive_type = config.settings.default_drive_type;
         let auto_check = config.settings.auto_check_update;
-        let restore_specs = saved_mounts.clone();
+        let restore_specs: Vec<mounts::MountSpec> = saved_mounts
+            .iter()
+            .filter(|m| m.auto_mount)
+            .cloned()
+            .collect();
 
         let mut view = Self {
             focus_handle: cx.focus_handle(),
@@ -1289,6 +1325,10 @@ impl AppView {
     }
 
     fn open_edit_mount(&mut self, id: &str, cx: &mut Context<Self>) {
+        if mounts::is_running(id) {
+            self.set_status(false, "该挂载正在运行，请先卸载后再修改配置", cx);
+            return;
+        }
         let Some(spec) = self.mounts.iter().find(|m| m.id == id).cloned() else {
             return;
         };
@@ -1368,28 +1408,49 @@ impl AppView {
                 Some(mac_path)
             },
         };
-        let id = self.wizard.edit_id.clone().unwrap_or_else(mounts::new_id);
+        let editing = self.wizard.edit_id.clone();
+        if let Some(id) = editing.as_deref() {
+            if mounts::is_running(id) {
+                self.screen = Screen::Mounts;
+                self.set_status(false, "该挂载正在运行，请先卸载后再修改配置", cx);
+                return;
+            }
+        }
+        let id = editing.clone().unwrap_or_else(mounts::new_id);
         let spec = mounts::MountSpec {
             id: id.clone(),
             storage_id: storage_id.clone(),
             path: self.wizard.sub.clone(),
-            label,
+            label: label.clone(),
             prefs,
             target: None,
+            auto_mount: false,
         };
+        let saved_label;
         if let Some(existing) = self.mounts.iter_mut().find(|m| m.id == id) {
             existing.storage_id = spec.storage_id.clone();
             existing.path = spec.path.clone();
             existing.label = spec.label.clone();
             existing.prefs = spec.prefs.clone();
+            // 编辑保存后不自动挂载，需要用户重新点击「挂载」
+            existing.auto_mount = false;
+            saved_label = existing.label.clone();
         } else {
-            self.mounts.push(spec.clone());
+            self.mounts.push(spec);
+            saved_label = label.clone();
         }
         if let Err(e) = mounts::save_mounts(&self.mounts) {
             self.set_status(false, e, cx);
             return;
         }
-        self.mount_spec(spec, cx);
+        self.wizard.edit_id = None;
+        self.screen = Screen::Mounts;
+        let msg = if editing.is_some() {
+            format!("已保存挂载「{saved_label}」的修改，点击「挂载」开始挂载")
+        } else {
+            format!("已创建挂载「{saved_label}」，点击「挂载」开始挂载")
+        };
+        self.set_status(true, msg, cx);
     }
 
     fn mount_spec(&mut self, spec: mounts::MountSpec, cx: &mut Context<Self>) {
@@ -1421,6 +1482,8 @@ impl AppView {
                     Ok(target) => {
                         if let Some(m) = this.mounts.iter_mut().find(|m| m.id == spec_id) {
                             m.target = Some(target.clone());
+                            // 手动挂载成功后，下次启动自动恢复，直到用户再次手动卸载
+                            m.auto_mount = true;
                         }
                         let _ = mounts::save_mounts(&this.mounts);
                         this.screen = Screen::Mounts;
@@ -1448,6 +1511,11 @@ impl AppView {
                 .unwrap_or_default();
             match mounts::unmount(id, &label) {
                 Ok(()) => {
+                    // 用户手动卸载：记录为不自动挂载，软件重启后不再自动恢复
+                    if let Some(m) = self.mounts.iter_mut().find(|m| m.id == id) {
+                        m.auto_mount = false;
+                    }
+                    let _ = mounts::save_mounts(&self.mounts);
                     self.status = Some((format!("已卸载「{label}」"), true));
                 }
                 Err(e) => {
@@ -1565,7 +1633,12 @@ impl AppView {
                 window_min_size: Some(size(px(440.), px(320.))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| TransferView::new(window, cx)),
+            |window, cx| {
+                // 进度窗口不允许手动关闭（标题栏关闭按钮 / Alt+F4 均拦截），
+                // 只能由用户取消全部任务或任务自动清理完毕后由程序关闭。
+                window.on_window_should_close(cx, |_window, _cx| false);
+                cx.new(|cx| TransferView::new(window, cx))
+            },
         ) {
             self.transfer_window = Some(handle);
             cx.spawn(async move |_this, cx| {
@@ -1575,6 +1648,7 @@ impl AppView {
                 let _ = handle.update(cx, |_, window, _| {
                     if let Some(native) = crate::tray::NativeWindow::from_window(window) {
                         native.focus_foreground();
+                        native.disable_close_button();
                     }
                 });
             })
@@ -2426,48 +2500,51 @@ impl AppView {
                         )),
                     );
                 }
-                actions = actions
-                    .child(
-                        key(
-                            SharedString::from(format!("edit-{}", spec.id)),
-                            "编辑",
-                            KeyTone::Plastic,
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.open_edit_mount(&edit_id, cx);
-                            },
-                        )),
+                let edit_button = if running {
+                    key_disabled(
+                        SharedString::from(format!("edit-{}", spec.id)),
+                        "编辑",
+                        true,
                     )
-                    .child(
-                        key(
-                            SharedString::from(format!("remove-{}", spec.id)),
-                            if confirming_remove {
-                                "确认移除"
+                } else {
+                    key(
+                        SharedString::from(format!("edit-{}", spec.id)),
+                        "编辑",
+                        KeyTone::Plastic,
+                        true,
+                    )
+                }
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_edit_mount(&edit_id, cx);
+                }));
+                actions = actions.child(edit_button).child(
+                    key(
+                        SharedString::from(format!("remove-{}", spec.id)),
+                        if confirming_remove {
+                            "确认移除"
+                        } else {
+                            "移除"
+                        },
+                        if confirming_remove {
+                            KeyTone::Stop
+                        } else {
+                            KeyTone::Ghost
+                        },
+                        true,
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            if this.confirm_remove.as_deref() == Some(remove_id.as_str()) {
+                                this.confirm_remove = None;
+                                this.remove_mount(&remove_id, cx);
                             } else {
-                                "移除"
-                            },
-                            if confirming_remove {
-                                KeyTone::Stop
-                            } else {
-                                KeyTone::Ghost
-                            },
-                            true,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                if this.confirm_remove.as_deref() == Some(remove_id.as_str()) {
-                                    this.confirm_remove = None;
-                                    this.remove_mount(&remove_id, cx);
-                                } else {
-                                    this.confirm_remove = Some(remove_id.clone());
-                                    this.confirm_delete = None;
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    );
+                                this.confirm_remove = Some(remove_id.clone());
+                                this.confirm_delete = None;
+                                cx.notify();
+                            }
+                        },
+                    )),
+                );
 
                 let card = div()
                     .flex()
@@ -2530,7 +2607,7 @@ impl AppView {
                     .text_size(px(12.))
                     .text_color(rgb(C_MUTED))
                     .pt(px(2.))
-                    .child("应用启动时会自动恢复上述挂载，退出时自动卸载。卸载后进程在后台退出，稍等片刻即可重新挂载。"),
+                    .child("新建挂载和手动卸载后不会自动挂载；手动挂载成功后下次启动会自动恢复；运行中的挂载需先卸载才能编辑。"),
             );
         }
 

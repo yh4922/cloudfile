@@ -53,6 +53,24 @@ impl NativeWindow {
         mac::order_out(self.ns_window as *mut std::ffi::c_void);
     }
 
+    /// 禁用系统标题栏的关闭按钮（上传进度窗口只能由程序自动关闭）。
+    pub fn disable_close_button(&self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let hwnd = self.hwnd as *mut core::ffi::c_void;
+            let menu = GetSystemMenu(hwnd, 0);
+            if !menu.is_null() {
+                // SC_CLOSE = 0xF060, MF_BYCOMMAND | MF_GRAYED
+                EnableMenuItem(menu, 0xF060, 0x0000_0001);
+                DrawMenuBar(hwnd);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 由 should_close 回调阻止关闭，红绿灯外观保持不变
+        }
+    }
+
     pub fn show(&self) {
         #[cfg(target_os = "windows")]
         unsafe {
@@ -244,6 +262,9 @@ extern "system" {
     fn BringWindowToTop(hwnd: *mut core::ffi::c_void) -> i32;
     fn SetFocus(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
     fn SetActiveWindow(hwnd: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GetSystemMenu(hwnd: *mut core::ffi::c_void, revert: i32) -> *mut core::ffi::c_void;
+    fn EnableMenuItem(menu: *mut core::ffi::c_void, item: u32, enable: u32) -> i32;
+    fn DrawMenuBar(hwnd: *mut core::ffi::c_void) -> i32;
 }
 
 #[cfg(target_os = "macos")]

@@ -35,6 +35,16 @@ pub struct MountSpec {
     /// 上次成功挂载的目标：Windows 盘符或 macOS 路径。
     #[serde(default)]
     pub target: Option<String>,
+    /// 软件启动时是否自动恢复挂载：
+    /// - 新建 / 手动卸载后为 false，重启不自动挂载；
+    /// - 用户手动挂载成功后为 true，下次启动自动恢复；
+    /// - 旧版本配置没有该字段，按 true 兼容。
+    #[serde(default = "default_auto_mount")]
+    pub auto_mount: bool,
+}
+
+fn default_auto_mount() -> bool {
+    true
 }
 
 struct Running {
@@ -765,5 +775,17 @@ mod tests {
         let p = expand_tilde("~/CloudFile");
         assert!(p.is_absolute());
         assert!(p.ends_with("CloudFile"));
+    }
+
+    #[test]
+    fn auto_mount_defaults_true_for_legacy_configs() {
+        let legacy = r#"{"id":"a","storage_id":"s","path":"docs","label":"旧挂载"}"#;
+        let spec: MountSpec = serde_json::from_str(legacy).unwrap();
+        assert!(spec.auto_mount);
+
+        let stopped =
+            r#"{"id":"b","storage_id":"s","path":"docs","label":"手动卸载","auto_mount":false}"#;
+        let spec: MountSpec = serde_json::from_str(stopped).unwrap();
+        assert!(!spec.auto_mount);
     }
 }
