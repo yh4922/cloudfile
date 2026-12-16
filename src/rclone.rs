@@ -385,6 +385,32 @@ fn sort_dir_names(dirs: &mut Vec<String>) {
     dirs.dedup();
 }
 
+/// 删除远端文件（用于取消上传时清理已经生成的部分文件或已上传文件）。
+/// 文件不存在视为成功。
+pub fn delete_file(conn: &Connection, secret: &Secret, sub: &str) -> Result<(), String> {
+    let mut cmd = command(conn, secret)?;
+    cmd.arg("deletefile")
+        .arg("--retries")
+        .arg("1")
+        .arg("--low-level-retries")
+        .arg("1")
+        .arg(remote_spec(conn, sub));
+    match run_capture(cmd) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let lower = e.to_lowercase();
+            if lower.contains("not found")
+                || lower.contains("no such file")
+                || lower.contains("doesn't exist")
+            {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// 测试连接，返回耗时（毫秒）。
 pub fn test_connection(conn: &Connection, secret: &Secret) -> Result<u128, String> {
     let mut cmd = command(conn, secret)?;

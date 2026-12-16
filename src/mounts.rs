@@ -40,6 +40,7 @@ pub struct MountSpec {
 struct Running {
     pid: u32,
     target: String,
+    rc_port: Option<u16>,
 }
 
 static RUNNING: OnceLock<Mutex<HashMap<String, Running>>> = OnceLock::new();
@@ -64,6 +65,47 @@ pub fn is_running(id: &str) -> bool {
 
 pub fn target_of(id: &str) -> Option<String> {
     running().lock().ok()?.get(id).map(|r| r.target.clone())
+}
+
+fn free_local_port() -> Option<u16> {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| a.port())
+}
+
+/// 暂停或恢复某个挂载下的后台上传：通过 rclone RC 的 core/bwlimit 限速/解除。
+pub fn set_paused(id: &str, paused: bool) -> Result<(), String> {
+    let port = running()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).and_then(|r| r.rc_port))
+        .ok_or_else(|| "该挂载没有可用的控制端口".to_string())?;
+    let url = format!("http://127.0.0.1:{port}/core/bwlimit");
+    let body = if paused {
+        r#"{"rate":"1k"}"#
+    } else {
+        r#"{"rate":"off"}"#
+    };
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(12)))
+        .build()
+        .into();
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match agent
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .send(body)
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(200 * (attempt + 1)));
+            }
+        }
+    }
+    Err(format!("调整上传速度失败：{last_err}"))
 }
 
 pub fn new_id() -> String {
@@ -358,14 +400,16 @@ fn log_level(line: &str) -> &'static str {
     }
 }
 
-fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, label: String) {
+fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, mount_id: String, label: String) {
     std::thread::spawn(move || {
         let buf = BufReader::new(reader);
         for line in buf.lines() {
             match line {
                 Ok(l) if !l.trim().is_empty() => {
                     // WebDAV 服务器普遍不支持配额查询，rclone 的 Statfs 失败只是提示，不影响读写
-                    if !l.contains("Statfs failed") && !crate::transfers::observe(&label, &l) {
+                    if !l.contains("Statfs failed")
+                        && !crate::transfers::observe(&mount_id, &label, &l)
+                    {
                         logbus::push(&label, log_level(&l), l);
                     }
                 }
@@ -437,6 +481,7 @@ pub fn mount(
 
     let cache = cache_dir().join(&spec.id);
     let _ = fs::create_dir_all(&cache);
+    let rc_port = free_local_port();
 
     let mut cmd = Command::new(&exe);
     rclone::apply_remote_env(&mut cmd, conn, secret);
@@ -459,6 +504,12 @@ pub fn mount(
         .arg("--dir-cache-time")
         .arg("1s")
         .arg(format!("--volname={}", slug(&spec.label)));
+    if let Some(port) = rc_port {
+        cmd.arg("--rc")
+            .arg("--rc-no-auth")
+            .arg("--rc-addr")
+            .arg(format!("127.0.0.1:{port}"));
+    }
     if spec.prefs.read_only {
         cmd.arg("--read-only");
     }
@@ -481,10 +532,10 @@ pub fn mount(
         .map_err(|e| format!("启动 rclone 挂载失败：{e}"))?;
     let pid = child.id();
     if let Some(out) = child.stdout.take() {
-        spawn_reader(out, spec.label.clone());
+        spawn_reader(out, spec.id.clone(), spec.label.clone());
     }
     if let Some(err) = child.stderr.take() {
-        spawn_reader(err, spec.label.clone());
+        spawn_reader(err, spec.id.clone(), spec.label.clone());
     }
 
     // 短暂等待，捕获参数错误导致的立即退出
@@ -510,6 +561,7 @@ pub fn mount(
             Running {
                 pid,
                 target: target.clone(),
+                rc_port,
             },
         );
     logbus::push(
@@ -586,7 +638,36 @@ pub fn unmount(id: &str, label: &str) -> Result<(), String> {
             .status();
     }
     logbus::push(label, "INFO", format!("已卸载 {}", info.target));
-    crate::transfers::mount_stopped(label);
+    crate::transfers::mount_stopped(id);
+    if let Ok(mut map) = stopping().lock() {
+        map.insert(id.to_string(), std::time::Instant::now());
+    }
+    Ok(())
+}
+
+/// 仅结束挂载进程，不标记传输失败（供“继续上传”重新挂载时使用）。
+/// 本地缓存中的脏文件会保留，重新挂载后 rclone 会继续上传。
+pub fn stop_process_only(id: &str) -> Result<(), String> {
+    let info = running()
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(id))
+        .ok_or_else(|| "挂载没有在运行".to_string())?;
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &info.pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &info.pid.to_string()])
+            .status();
+    }
     if let Ok(mut map) = stopping().lock() {
         map.insert(id.to_string(), std::time::Instant::now());
     }

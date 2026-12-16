@@ -1,6 +1,7 @@
 mod app;
 mod icon_data;
 mod input;
+mod transfer_view;
 
 pub use app::AppView;
 
@@ -96,7 +97,6 @@ fn hide_native_traffic_lights() {
 }
 
 pub fn run(start_hidden: bool) {
-    crate::sysprogress::start();
     gpui::Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {

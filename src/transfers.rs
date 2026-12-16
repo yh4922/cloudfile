@@ -3,7 +3,7 @@
 //! rclone 在 Full / Minimal 缓存模式下把文件写入本地缓存后立刻返回成功，
 //! 随后在后台异步上传到远端。这里把 `vfs cache: queuing for upload` /
 //! `Copied (new)` / `upload succeeded / failed` 以及 `--stats-one-line`
-//! 的进度行转成可见的传输列表。
+//! 的进度行转成可见的传输列表，并支持按挂载暂停/取消。
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -16,20 +16,35 @@ pub enum TransferStatus {
     Uploading,
     Completed,
     Failed,
+    Cancelled,
 }
 
 #[derive(Clone, Debug)]
 pub struct TransferItem {
     pub id: u64,
+    /// 所属挂载 id（用于暂停/取消）
+    pub mount_id: String,
+    /// 所属挂载显示名称
     pub mount: String,
     pub file: String,
     pub status: TransferStatus,
+    /// 是否处于暂停（该挂载的全部上传被限速暂停）
+    pub paused: bool,
     pub percent: Option<f32>,
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub speed: String,
     pub eta: String,
     pub error: Option<String>,
+}
+
+impl TransferItem {
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status,
+            TransferStatus::Queued | TransferStatus::Uploading
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -80,16 +95,13 @@ impl State {
     }
 
     fn active_count(&self) -> usize {
-        self.items
-            .iter()
-            .filter(|i| matches!(i.status, TransferStatus::Queued | TransferStatus::Uploading))
-            .count()
+        self.items.iter().filter(|i| i.is_active()).count()
     }
 
     fn active_ids(&self) -> Vec<u64> {
         self.items
             .iter()
-            .filter(|i| matches!(i.status, TransferStatus::Queued | TransferStatus::Uploading))
+            .filter(|i| i.is_active())
             .map(|i| i.id)
             .collect()
     }
@@ -98,7 +110,10 @@ impl State {
         while self.items.len() > MAX_ITEMS {
             // 优先丢弃最早的已结束记录
             if let Some(pos) = self.items.iter().position(|i| {
-                matches!(i.status, TransferStatus::Completed | TransferStatus::Failed)
+                matches!(
+                    i.status,
+                    TransferStatus::Completed | TransferStatus::Failed | TransferStatus::Cancelled
+                )
             }) {
                 self.items.remove(pos);
             } else {
@@ -107,15 +122,14 @@ impl State {
         }
     }
 
-    fn find_active_mut(&mut self, mount: &str, file: &str) -> Option<&mut TransferItem> {
-        self.items.iter_mut().rev().find(|i| {
-            i.mount == mount
-                && i.file == file
-                && matches!(i.status, TransferStatus::Queued | TransferStatus::Uploading)
-        })
+    fn find_active_mut(&mut self, mount_id: &str, file: &str) -> Option<&mut TransferItem> {
+        self.items
+            .iter_mut()
+            .rev()
+            .find(|i| i.mount_id == mount_id && i.file == file && i.is_active())
     }
 
-    fn apply_line(&mut self, mount: &str, raw: &str) {
+    fn apply_line(&mut self, mount_id: &str, mount_label: &str, raw: &str) {
         let Some((level, msg)) = split_log_line(raw) else {
             return;
         };
@@ -134,8 +148,9 @@ impl State {
                 return;
             }
             // 同一文件重复排队时重置已有条目
-            if let Some(existing) = self.find_active_mut(mount, &file) {
+            if let Some(existing) = self.find_active_mut(mount_id, &file) {
                 existing.status = TransferStatus::Queued;
+                existing.paused = false;
                 existing.percent = None;
                 existing.done_bytes = 0;
                 existing.total_bytes = 0;
@@ -143,11 +158,17 @@ impl State {
             } else {
                 let id = self.next_id;
                 self.next_id += 1;
+                let mount_paused = self
+                    .items
+                    .iter()
+                    .any(|i| i.mount_id == mount_id && i.paused && i.is_active());
                 self.items.push_back(TransferItem {
                     id,
-                    mount: mount.to_string(),
+                    mount_id: mount_id.to_string(),
+                    mount: mount_label.to_string(),
                     file,
                     status: TransferStatus::Queued,
+                    paused: mount_paused,
                     percent: None,
                     done_bytes: 0,
                     total_bytes: 0,
@@ -175,8 +196,9 @@ impl State {
                 .map(trim_file_prefix)
                 .unwrap_or_default();
             let agg_total = self.aggregate.total_bytes;
-            if let Some(item) = self.find_active_mut(mount, &file) {
+            if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
+                item.paused = false;
                 item.percent = Some(100.0);
                 if item.total_bytes == 0 {
                     item.total_bytes = agg_total;
@@ -194,8 +216,9 @@ impl State {
         if let Some(idx) = msg.find("Copied (") {
             let file = trim_file_prefix(&msg[..idx]);
             let agg_total = self.aggregate.total_bytes;
-            if let Some(item) = self.find_active_mut(mount, &file) {
+            if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Completed;
+                item.paused = false;
                 item.percent = Some(100.0);
                 if item.total_bytes == 0 && agg_total > 0 {
                     item.total_bytes = agg_total;
@@ -203,6 +226,30 @@ impl State {
                 }
                 item.done_bytes = item.total_bytes.max(item.done_bytes);
                 item.error = None;
+            }
+            if self.active_count() == 0 {
+                self.aggregate = Aggregate::default();
+            }
+            self.bump();
+            return;
+        }
+
+        if msg.contains("upload canceled") || msg.contains("upload cancelled") {
+            let file = msg
+                .split(':')
+                .next()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if let Some(item) = self
+                .items
+                .iter_mut()
+                .rev()
+                .find(|i| i.mount_id == mount_id && i.file == file && i.is_active())
+            {
+                item.status = TransferStatus::Cancelled;
+                item.paused = false;
+                item.speed.clear();
+                item.eta.clear();
             }
             if self.active_count() == 0 {
                 self.aggregate = Aggregate::default();
@@ -220,8 +267,9 @@ impl State {
                 .next()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            if let Some(item) = self.find_active_mut(mount, &file) {
+            if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Failed;
+                item.paused = false;
                 item.error = Some(msg.clone());
                 item.speed.clear();
                 item.eta.clear();
@@ -239,7 +287,7 @@ impl State {
                 .next()
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
-            if let Some(item) = self.find_active_mut(mount, &file) {
+            if let Some(item) = self.find_active_mut(mount_id, &file) {
                 item.status = TransferStatus::Uploading;
                 self.bump();
             }
@@ -270,7 +318,7 @@ impl State {
                 }
             }
         } else {
-            // 多个文件同时上传：聚合进度在页面顶部展示，条目只标记为上传中
+            // 多个文件同时上传：聚合进度在窗口顶部展示，条目只标记为上传中
             for id in active_ids {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
                     if agg.done_bytes > 0 && item.status == TransferStatus::Queued {
@@ -286,16 +334,12 @@ impl State {
         }
     }
 
-    fn mount_stopped(&mut self, label: &str) {
+    fn mount_stopped(&mut self, mount_id: &str) {
         let mut changed = false;
         for item in self.items.iter_mut() {
-            if item.mount == label
-                && matches!(
-                    item.status,
-                    TransferStatus::Queued | TransferStatus::Uploading
-                )
-            {
+            if item.mount_id == mount_id && item.is_active() {
                 item.status = TransferStatus::Failed;
+                item.paused = false;
                 item.error = Some("挂载已卸载，上传未完成".to_string());
                 item.speed.clear();
                 item.eta.clear();
@@ -310,10 +354,36 @@ impl State {
         }
     }
 
+    fn set_mount_paused(&mut self, mount_id: &str, paused: bool) {
+        let mut changed = false;
+        for item in self.items.iter_mut() {
+            if item.mount_id == mount_id && item.is_active() {
+                item.paused = paused;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
+    fn mark_cancelled(&mut self, mount_id: &str, file: &str) {
+        if let Some(item) = self.find_active_mut(mount_id, file) {
+            item.status = TransferStatus::Cancelled;
+            item.paused = false;
+            item.error = None;
+            item.speed.clear();
+            item.eta.clear();
+            self.bump();
+        }
+        if self.active_count() == 0 {
+            self.aggregate = Aggregate::default();
+        }
+    }
+
     fn clear_finished(&mut self) {
         let before = self.items.len();
-        self.items
-            .retain(|i| matches!(i.status, TransferStatus::Queued | TransferStatus::Uploading));
+        self.items.retain(|i| i.is_active());
         if self.items.len() != before {
             self.bump();
         }
@@ -327,12 +397,12 @@ fn state() -> &'static Mutex<State> {
 }
 
 /// 解析一行 rclone 日志。返回 true 表示该行是纯进度统计，不应再写入事件日志。
-pub fn observe(mount: &str, raw: &str) -> bool {
+pub fn observe(mount_id: &str, mount_label: &str, raw: &str) -> bool {
     let stats_only = split_log_line(raw)
         .map(|(level, msg)| level == "NOTICE" && parse_stats(&msg).is_some())
         .unwrap_or(false);
     if let Ok(mut st) = state().lock() {
-        st.apply_line(mount, raw);
+        st.apply_line(mount_id, mount_label, raw);
     }
     stats_only
 }
@@ -350,10 +420,37 @@ pub fn snapshot() -> TransferSnapshot {
     }
 }
 
+/// 查询单个上传任务（用于取消时获取挂载、文件信息）。
+pub fn item(mount_id: &str, file: &str) -> Option<TransferItem> {
+    let st = match state().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    st.items
+        .iter()
+        .rev()
+        .find(|i| i.mount_id == mount_id && i.file == file)
+        .cloned()
+}
+
 /// 卸载挂载时把尚未完成的上传标记为失败。
-pub fn mount_stopped(label: &str) {
+pub fn mount_stopped(mount_id: &str) {
     if let Ok(mut st) = state().lock() {
-        st.mount_stopped(label);
+        st.mount_stopped(mount_id);
+    }
+}
+
+/// 暂停或恢复某个挂载下的全部上传任务（界面状态）。
+pub fn set_mount_paused(mount_id: &str, paused: bool) {
+    if let Ok(mut st) = state().lock() {
+        st.set_mount_paused(mount_id, paused);
+    }
+}
+
+/// 将某个上传标记为已取消。
+pub fn mark_cancelled(mount_id: &str, file: &str) {
+    if let Ok(mut st) = state().lock() {
+        st.mark_cancelled(mount_id, file);
     }
 }
 
@@ -420,7 +517,6 @@ fn split_log_line(raw: &str) -> Option<(&'static str, String)> {
             return Some((level, rest.trim().to_string()));
         }
     }
-    // 没有级别前缀的行不是 rclone 结构化日志
     None
 }
 
@@ -434,7 +530,6 @@ fn parse_stats(msg: &str) -> Option<Aggregate> {
     let (done_s, total_s) = parts[0].split_once('/')?;
     let done = parse_size(done_s)?;
     let total = parse_size(total_s)?;
-    // 百分比可能是 "91%" 或 "-"
     let pct_s = parts[1].trim();
     let percent = pct_s
         .strip_suffix('%')
@@ -446,7 +541,6 @@ fn parse_stats(msg: &str) -> Option<Aggregate> {
                 None
             }
         });
-    // 速度文本，如 "1.234 MiB/s"
     let speed = parts[2].trim().to_string();
     if !speed.ends_with("/s") {
         return None;
@@ -504,6 +598,7 @@ mod tests {
         let mut st = State::new();
         st.apply_line(
             "m",
+            "m",
             "2026/12/16 11:19:00 INFO  : big.bin: vfs cache: queuing for upload in 5s",
         );
         assert_eq!(st.active_count(), 1);
@@ -512,13 +607,18 @@ mod tests {
 
         st.apply_line(
             "m",
+            "m",
             "2026/12/16 11:19:05 NOTICE:   36.215 MiB / 40 MiB, 91%, 1.2 MiB/s, ETA 3s",
         );
         assert_eq!(st.items[0].status, TransferStatus::Uploading);
         assert_eq!(st.items[0].percent, Some(91.0));
         assert_eq!(st.aggregate.total_bytes, 40 * 1024 * 1024);
 
-        st.apply_line("m", "2026/12/16 11:19:05 INFO  : big.bin: Copied (new)");
+        st.apply_line(
+            "m",
+            "m",
+            "2026/12/16 11:19:05 INFO  : big.bin: Copied (new)",
+        );
         assert_eq!(st.items[0].status, TransferStatus::Completed);
         assert_eq!(st.active_count(), 0);
         assert_eq!(st.items[0].percent, Some(100.0));
@@ -530,9 +630,11 @@ mod tests {
         let mut st = State::new();
         st.apply_line(
             "m",
+            "m",
             "2026/12/16 11:19:00 INFO  : dir/a.zip: vfs cache: queuing for upload in 1s",
         );
         st.apply_line(
+            "m",
             "m",
             "2026/12/16 11:19:02 ERROR : dir/a.zip: vfs cache: upload failed: connection reset",
         );
@@ -542,6 +644,23 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("connection reset"));
+    }
+
+    #[test]
+    fn pause_and_cancel() {
+        let mut st = State::new();
+        st.apply_line(
+            "m1",
+            "mount-one",
+            "2026/12/16 11:19:00 INFO  : a.bin: vfs cache: queuing for upload in 1s",
+        );
+        st.set_mount_paused("m1", true);
+        assert!(st.items[0].paused);
+        st.set_mount_paused("m1", false);
+        assert!(!st.items[0].paused);
+        st.mark_cancelled("m1", "a.bin");
+        assert_eq!(st.items[0].status, TransferStatus::Cancelled);
+        assert_eq!(st.active_count(), 0);
     }
 
     #[test]

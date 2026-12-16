@@ -1,3 +1,4 @@
+use super::transfer_view::TransferView;
 use crate::config::{
     AppConfig, CacheMode, Connection, DriveType, MountPrefs, Protocol, ProtocolConfig, S3Config,
     Secret, SftpAuth, SftpConfig, WebDavConfig,
@@ -5,10 +6,10 @@ use crate::config::{
 use crate::ui::input::TextInput;
 use crate::{autostart, logbus, mounts, rclone, secrets, update};
 use gpui::{
-    div, point, prelude::*, px, rgb, svg, AnyElement, App, ClickEvent, Context, Div, Entity,
-    FocusHandle, Focusable, FontFallbacks, FontWeight, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollHandle, SharedString, Stateful, Subscription,
-    Window, WindowControlArea,
+    div, point, prelude::*, px, rgb, size, svg, AnyElement, App, Bounds, ClickEvent, Context, Div,
+    Entity, FocusHandle, Focusable, FontFallbacks, FontWeight, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, ScrollHandle, SharedString, Stateful,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -737,6 +738,7 @@ pub struct AppView {
     dir_jump_focus_pending: bool,
     show_hidden_dirs: bool,
     transfer_snapshot: crate::transfers::TransferSnapshot,
+    transfer_window: Option<gpui::WindowHandle<TransferView>>,
 }
 
 impl Focusable for AppView {
@@ -832,6 +834,7 @@ impl AppView {
             dir_jump_focus_pending: false,
             show_hidden_dirs: false,
             transfer_snapshot: crate::transfers::snapshot(),
+            transfer_window: None,
         };
 
         // 托盘初始化（等事件循环启动后在主线程创建）与事件轮询
@@ -876,7 +879,7 @@ impl AppView {
                         }
                         changed = true;
                     }
-                    if this.refresh_transfers() {
+                    if this.refresh_transfers(cx) {
                         changed = true;
                     }
                     if changed {
@@ -1519,13 +1522,45 @@ impl AppView {
     }
 
     /// 同步传输状态；当最后一笔上传完成或失败时给出一次状态提示。
-    fn refresh_transfers(&mut self) -> bool {
+    /// 打开或唤醒独立的文件上传进度窗口。
+    fn open_transfer_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.transfer_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.transfer_window = None;
+        }
+        let bounds = Bounds::centered(None, size(px(620.), px(560.)), cx);
+        if let Ok(handle) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("CloudFile · 文件上传".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(560.), px(480.))),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(TransferView::new),
+        ) {
+            self.transfer_window = Some(handle);
+        }
+    }
+
+    fn refresh_transfers(&mut self, cx: &mut Context<Self>) -> bool {
         let snap = crate::transfers::snapshot();
         if snap.version == self.transfer_snapshot.version {
             return false;
         }
         let was_active = self.transfer_snapshot.active > 0;
         self.transfer_snapshot = snap;
+        if !was_active && self.transfer_snapshot.active > 0 {
+            // 有新的上传任务开始：弹出独立进度窗口并自动获取焦点
+            self.open_transfer_window(cx);
+        }
         if was_active && self.transfer_snapshot.active == 0 {
             if let Some(item) = self.transfer_snapshot.items.first() {
                 match item.status {

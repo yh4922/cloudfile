@@ -110,6 +110,10 @@ pub const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/icons/lucide/network.svg"),
     ),
     (
+        "pause",
+        include_bytes!("../../assets/icons/lucide/pause.svg"),
+    ),
+    (
         "pencil",
         include_bytes!("../../assets/icons/lucide/pencil.svg"),
     ),
