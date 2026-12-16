@@ -1332,6 +1332,7 @@ impl AppView {
         let Some(spec) = self.mounts.iter().find(|m| m.id == id).cloned() else {
             return;
         };
+        self.confirm_remove = None;
         self.reset_wizard_defaults(cx);
         self.wizard.edit_id = Some(spec.id.clone());
         self.wizard.storage_id = Some(spec.storage_id.clone());
@@ -1502,6 +1503,7 @@ impl AppView {
         if self.wizard.busy {
             return;
         }
+        self.confirm_remove = None;
         if mounts::is_running(id) {
             let label = self
                 .mounts
@@ -2545,6 +2547,22 @@ impl AppView {
                         },
                     )),
                 );
+                if confirming_remove {
+                    actions = actions.child(
+                        key(
+                            SharedString::from(format!("remove-cancel-{}", spec.id)),
+                            "取消",
+                            KeyTone::Plastic,
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.confirm_remove = None;
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
 
                 let card = div()
                     .flex()
