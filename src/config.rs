@@ -106,7 +106,7 @@ impl CacheMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            CacheMode::Off => "关",
+            CacheMode::Off => "直接上传",
             CacheMode::Minimal => "Minimal",
             CacheMode::Full => "Full",
         }
@@ -164,7 +164,7 @@ impl Default for MountPrefs {
     fn default() -> Self {
         Self {
             read_only: false,
-            cache_mode: CacheMode::Full,
+            cache_mode: CacheMode::Off,
             drive_type: DriveType::Local,
             win_drive: None,
             mac_path: None,
@@ -272,7 +272,7 @@ impl Default for Settings {
         Self {
             auto_check_update: true,
             default_read_only: false,
-            default_cache: CacheMode::Full,
+            default_cache: CacheMode::Off,
             default_drive_type: DriveType::Local,
             mac_root: default_mac_root(),
         }
