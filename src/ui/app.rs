@@ -4306,7 +4306,7 @@ impl AppView {
                 .child(legend("缓存模式", C_MUTED))
                 .child(cache_row)
                 .child(div().text_size(px(11.)).text_color(rgb(C_MUTED)).child(
-                    "直接上传：写入直接上传到云端，资源管理器复制进度条会持续到上传完成；Full / Minimal：先写本地缓存再后台上传，兼容性更好，上传进度由 CloudFile 系统上传进度窗口显示。",
+                    "Full：读写都走本地缓存，兼容性最好（推荐）；Minimal：仅对读写打开的文件使用缓存，节省磁盘空间。文件写入本地缓存后会在后台自动上传，上传进度由 CloudFile 系统上传进度窗口显示。",
                 )),
         );
 

@@ -76,7 +76,14 @@ pub fn new_id() -> String {
 
 pub fn load_mounts() -> Vec<MountSpec> {
     match fs::read_to_string(mounts_path()) {
-        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default(),
+        Ok(text) => {
+            let mut mounts: Vec<MountSpec> =
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+            for m in &mut mounts {
+                m.prefs.cache_mode = m.prefs.cache_mode.normalized();
+            }
+            mounts
+        }
         Err(_) => Vec::new(),
     }
 }

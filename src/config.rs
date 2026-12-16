@@ -94,11 +94,11 @@ pub enum CacheMode {
 }
 
 impl CacheMode {
-    pub const ALL: [CacheMode; 3] = [CacheMode::Off, CacheMode::Minimal, CacheMode::Full];
+    pub const ALL: [CacheMode; 2] = [CacheMode::Minimal, CacheMode::Full];
 
     pub fn rclone_value(&self) -> &'static str {
         match self {
-            CacheMode::Off => "off",
+            CacheMode::Off => "full",
             CacheMode::Minimal => "minimal",
             CacheMode::Full => "full",
         }
@@ -106,9 +106,18 @@ impl CacheMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            CacheMode::Off => "直接上传",
+            CacheMode::Off => "Full",
             CacheMode::Minimal => "Minimal",
             CacheMode::Full => "Full",
+        }
+    }
+
+    /// rclone 的 off 模式不支持随机写、截断等操作，资源管理器复制可执行文件等会失败，
+    /// 旧配置中的 off 统一迁移为 Full。
+    pub fn normalized(self) -> Self {
+        match self {
+            CacheMode::Off => CacheMode::Full,
+            other => other,
         }
     }
 
@@ -164,7 +173,7 @@ impl Default for MountPrefs {
     fn default() -> Self {
         Self {
             read_only: false,
-            cache_mode: CacheMode::Off,
+            cache_mode: CacheMode::Full,
             drive_type: DriveType::Local,
             win_drive: None,
             mac_path: None,
@@ -272,7 +281,7 @@ impl Default for Settings {
         Self {
             auto_check_update: true,
             default_read_only: false,
-            default_cache: CacheMode::Off,
+            default_cache: CacheMode::Full,
             default_drive_type: DriveType::Local,
             mac_root: default_mac_root(),
         }
@@ -332,7 +341,10 @@ impl AppConfig {
         match fs::read_to_string(&path) {
             Ok(text) => {
                 match serde_json::from_str::<AppConfig>(text.trim_start_matches('\u{feff}')) {
-                    Ok(cfg) => cfg,
+                    Ok(mut cfg) => {
+                        cfg.normalize();
+                        cfg
+                    }
                     Err(err) => {
                         crate::logbus::push(
                             "system",
@@ -360,6 +372,14 @@ impl AppConfig {
 
     pub fn connection(&self, id: &str) -> Option<&Connection> {
         self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// 迁移旧配置：off 缓存模式统一改为 Full。
+    pub fn normalize(&mut self) {
+        for conn in &mut self.connections {
+            conn.mount.cache_mode = conn.mount.cache_mode.normalized();
+        }
+        self.settings.default_cache = self.settings.default_cache.normalized();
     }
 
     pub fn connection_mut(&mut self, id: &str) -> Option<&mut Connection> {
