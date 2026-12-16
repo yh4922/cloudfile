@@ -364,7 +364,9 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, label: String) {
         for line in buf.lines() {
             match line {
                 Ok(l) if !l.trim().is_empty() => {
-                    logbus::push(&label, log_level(&l), l);
+                    if !crate::transfers::observe(&label, &l) {
+                        logbus::push(&label, log_level(&l), l);
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => break,
@@ -445,7 +447,14 @@ pub fn mount(
         .arg("--cache-dir")
         .arg(&cache)
         .arg("--log-level")
-        .arg("WARNING")
+        .arg("INFO")
+        .arg("--stats")
+        .arg("1s")
+        .arg("--stats-one-line")
+        .arg("--stats-log-level")
+        .arg("NOTICE")
+        .arg("--vfs-write-back")
+        .arg("1s")
         .arg(format!("--volname={}", slug(&spec.label)));
     if spec.prefs.read_only {
         cmd.arg("--read-only");
@@ -571,6 +580,7 @@ pub fn unmount(id: &str, label: &str) -> Result<(), String> {
             .status();
     }
     logbus::push(label, "INFO", format!("已卸载 {}", info.target));
+    crate::transfers::mount_stopped(label);
     if let Ok(mut map) = stopping().lock() {
         map.insert(id.to_string(), std::time::Instant::now());
     }

@@ -13,6 +13,10 @@ pub const ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../../assets/icons/lucide/arrow-up.svg"),
     ),
     (
+        "arrow-up-down",
+        include_bytes!("../../assets/icons/lucide/arrow-up-down.svg"),
+    ),
+    (
         "check",
         include_bytes!("../../assets/icons/lucide/check.svg"),
     ),
@@ -27,6 +31,10 @@ pub const ICONS: &[(&str, &[u8])] = &[
     (
         "circle",
         include_bytes!("../../assets/icons/lucide/circle.svg"),
+    ),
+    (
+        "circle-alert",
+        include_bytes!("../../assets/icons/lucide/circle-alert.svg"),
     ),
     (
         "circle-check",

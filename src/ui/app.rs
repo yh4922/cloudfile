@@ -730,6 +730,7 @@ pub struct AppView {
     dir_jump_match: Option<usize>,
     dir_jump_focus_pending: bool,
     show_hidden_dirs: bool,
+    transfer_snapshot: crate::transfers::TransferSnapshot,
 }
 
 impl Focusable for AppView {
@@ -824,6 +825,7 @@ impl AppView {
             dir_jump_match: None,
             dir_jump_focus_pending: false,
             show_hidden_dirs: false,
+            transfer_snapshot: crate::transfers::snapshot(),
         };
 
         // 托盘初始化（等事件循环启动后在主线程创建）与事件轮询
@@ -856,6 +858,7 @@ impl AppView {
                 .await;
             let alive = this
                 .update(cx, |this, cx| {
+                    let mut changed = false;
                     let entries = logbus::since(this.last_log_seq);
                     if !entries.is_empty() {
                         this.last_log_seq =
@@ -865,6 +868,12 @@ impl AppView {
                             let overflow = this.logs.len() - 300;
                             this.logs.drain(0..overflow);
                         }
+                        changed = true;
+                    }
+                    if this.refresh_transfers() {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 })
@@ -1487,6 +1496,31 @@ impl AppView {
                 cx.notify();
             },
         );
+    }
+
+    /// 同步传输状态；当最后一笔上传完成或失败时给出一次状态提示。
+    fn refresh_transfers(&mut self) -> bool {
+        let snap = crate::transfers::snapshot();
+        if snap.version == self.transfer_snapshot.version {
+            return false;
+        }
+        let was_active = self.transfer_snapshot.active > 0;
+        self.transfer_snapshot = snap;
+        if was_active && self.transfer_snapshot.active == 0 {
+            if let Some(item) = self.transfer_snapshot.items.first() {
+                match item.status {
+                    crate::transfers::TransferStatus::Completed => {
+                        self.status = Some((format!("上传完成：{}", item.file), true));
+                    }
+                    crate::transfers::TransferStatus::Failed => {
+                        let reason = item.error.clone().unwrap_or_else(|| "未知错误".to_string());
+                        self.status = Some((format!("上传失败：{}（{reason}）", item.file), false));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     // ───────────── 渲染：侧栏 ─────────────
