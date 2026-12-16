@@ -364,7 +364,8 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(reader: R, label: String) {
         for line in buf.lines() {
             match line {
                 Ok(l) if !l.trim().is_empty() => {
-                    if !crate::transfers::observe(&label, &l) {
+                    // WebDAV 服务器普遍不支持配额查询，rclone 的 Statfs 失败只是提示，不影响读写
+                    if !l.contains("Statfs failed") && !crate::transfers::observe(&label, &l) {
                         logbus::push(&label, log_level(&l), l);
                     }
                 }
