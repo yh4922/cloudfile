@@ -456,6 +456,8 @@ pub fn mount(
         .arg("NOTICE")
         .arg("--vfs-write-back")
         .arg("1s")
+        .arg("--dir-cache-time")
+        .arg("1s")
         .arg(format!("--volname={}", slug(&spec.label)));
     if spec.prefs.read_only {
         cmd.arg("--read-only");

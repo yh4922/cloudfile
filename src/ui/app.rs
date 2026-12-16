@@ -662,6 +662,12 @@ struct ScrollDrag {
     grab: f32,
 }
 
+/// WebDAV 不允许直接挂载根目录：根目录在部分 WebDAV 服务上禁止上传文件，
+/// 且外部变更无法及时感知。要求至少选择一个子目录。
+fn webdav_root_blocked(conn: &Connection, sub: &str) -> bool {
+    matches!(conn.config, ProtocolConfig::WebDav(_)) && sub.trim_matches('/').is_empty()
+}
+
 fn browse_display(conn: &Connection, sub: &str) -> String {
     if matches!(conn.config, ProtocolConfig::Sftp(_)) {
         let p = rclone::normalize_sftp_path(sub);
@@ -1307,7 +1313,12 @@ impl AppView {
         self.wizard
             .label_input
             .update(cx, |i, cx| i.set_value(&spec.label, cx));
-        self.wizard.step = 2;
+        let blocked_root = self
+            .config
+            .connection(&spec.storage_id)
+            .map(|c| webdav_root_blocked(c, &self.wizard.sub))
+            .unwrap_or(false);
+        self.wizard.step = if blocked_root { 1 } else { 2 };
         self.screen = Screen::MountWizard;
         self.status = None;
         self.load_dirs(cx);
@@ -1326,6 +1337,15 @@ impl AppView {
             self.set_status(false, "所选云存储不存在", cx);
             return;
         };
+        if webdav_root_blocked(&conn, &self.wizard.sub) {
+            self.wizard.step = 1;
+            self.status = Some((
+                "WebDAV 不能直接挂载根目录，请选择一个子目录".to_string(),
+                false,
+            ));
+            self.load_dirs(cx);
+            return;
+        }
         let auto_label = mounts::make_label(&conn.name, &self.wizard.sub);
         let custom_label = self.wizard.label_input.read(cx).value().trim().to_string();
         let label = if custom_label.is_empty() {
@@ -3510,6 +3530,10 @@ impl AppView {
         let selected_full = selected_dir
             .as_ref()
             .map(|name| rclone::join_browse_path(&conn, &self.wizard.sub, name));
+        let effective_path = selected_full
+            .clone()
+            .unwrap_or_else(|| self.wizard.sub.clone());
+        let root_blocked = webdav_root_blocked(&conn, &effective_path);
         let query = self.dir_jump_query.clone();
         let jump_match_name = self.dir_jump_match.and_then(|i| visible.get(i).cloned());
         let (hint_text, hint_color) = if query.is_empty() {
@@ -3635,6 +3659,32 @@ impl AppView {
                 cx.notify();
             }),
         );
+        let root_warning = if root_blocked {
+            Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_none()
+                    .mt(px(12.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(C_DANGER_BORDER))
+                    .bg(rgb(C_DANGER_WASH))
+                    .child(icon_svg("circle-alert", 16., C_DANGER))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(C_DANGER))
+                            .child("WebDAV 不能直接挂载根目录（部分服务禁止在根目录上传文件，且云端删除的文件可能无法及时同步）。请在下方双击进入或选择至少一个子目录；没有子目录时请先在网页端新建。"),
+                    ),
+            )
+        } else {
+            None
+        };
         let toolbar = div()
             .flex()
             .flex_row()
@@ -3942,50 +3992,71 @@ impl AppView {
             )
             .child(selected_chip)
             .child(div().flex_1())
-            .child(div().text_size(px(12.)).text_color(rgb(C_MUTED)).child(
-                if selected_dir.is_some() {
-                    "点下一步挂载已选文件夹，或双击进入"
-                } else {
-                    "单击选中，双击进入文件夹"
-                },
-            ))
             .child(
-                key_icon_right(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(if root_blocked { C_DANGER } else { C_MUTED }))
+                    .child(if root_blocked {
+                        "请先选择或进入一个子目录"
+                    } else if selected_dir.is_some() {
+                        "点下一步挂载已选文件夹，或双击进入"
+                    } else {
+                        "单击选中，双击进入文件夹"
+                    }),
+            )
+            .child({
+                let next_button = key_icon_right(
                     "wiz-step1-next",
                     "chevron-right",
-                    "下一步：挂载选项",
-                    KeyTone::Run,
+                    if root_blocked {
+                        "请选择子目录"
+                    } else {
+                        "下一步：挂载选项"
+                    },
+                    if root_blocked {
+                        KeyTone::Ghost
+                    } else {
+                        KeyTone::Run
+                    },
                     false,
                 )
                 .h(px(38.))
-                .min_w(px(168.))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(sel) = this.wizard.selected_dir.clone() {
-                        let Some(conn) = this
-                            .wizard
-                            .storage_id
-                            .as_ref()
-                            .and_then(|id| this.config.connection(id))
-                            .cloned()
-                        else {
-                            this.set_status(false, "所选云存储不存在", cx);
-                            return;
-                        };
-                        this.wizard.sub = rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
-                        this.wizard.selected_dir = None;
-                    }
-                    this.wizard.step = 2;
-                    cx.notify();
-                })),
-            );
+                .min_w(px(168.));
+                if root_blocked {
+                    next_button
+                } else {
+                    next_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(sel) = this.wizard.selected_dir.clone() {
+                            let Some(conn) = this
+                                .wizard
+                                .storage_id
+                                .as_ref()
+                                .and_then(|id| this.config.connection(id))
+                                .cloned()
+                            else {
+                                this.set_status(false, "所选云存储不存在", cx);
+                                return;
+                            };
+                            this.wizard.sub =
+                                rclone::join_browse_path(&conn, &this.wizard.sub, &sel);
+                            this.wizard.selected_dir = None;
+                        }
+                        this.wizard.step = 2;
+                        cx.notify();
+                    }))
+                }
+            });
 
-        panel()
+        let mut body = panel()
             .flex_1()
             .min_h(px(0.))
             .p(px(20.))
             .child(head)
-            .child(path_bar)
-            .child(toolbar)
+            .child(path_bar);
+        if let Some(warning) = root_warning {
+            body = body.child(warning);
+        }
+        body.child(toolbar)
             .child(list_area)
             .child(footer)
             .into_any_element()
