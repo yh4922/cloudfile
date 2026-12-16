@@ -446,7 +446,7 @@ pub fn mount(
         .arg(&cache)
         .arg("--log-level")
         .arg("WARNING")
-        .arg(format!("--volname=CloudFile-{}", slug(&spec.label)));
+        .arg(format!("--volname={}", slug(&spec.label)));
     if spec.prefs.read_only {
         cmd.arg("--read-only");
     }
